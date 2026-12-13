@@ -144,3 +144,55 @@ The isolated Prefill KV benchmark alternates graph replay order, checks full cac
 after page permutations and ragged writes, and reports NPU event and synchronized
 wall time across 28 layers. Its scope excludes FIA, the rest of the transformer
 and host scheduling.
+
+## Longer runs and input diversity
+
+For a larger tail-latency sample, use a separate results directory and run
+the same command with `--num-prompts 1600`. This yields 400 logical batches
+per cache state. The four warmup pairs are excluded from timing. Keep this
+distribution separate from the two 100-batch runs.
+
+For a separate ranking test, prepare a fresh copy of `fullrank.py` with
+the rank audit patch as above. From the same clean results directory,
+apply the additional patch before running either arm.
+
+```bash
+git apply "$CANDIDATE/tools/npu/patches/onerec_sid_history.patch"
+```
+
+Run the benchmark command with `--num-prompts 16` and the original batch
+size, input length and beam width. This version replaces the text variants
+with 128 synthetic histories. Each history resamples complete three-token
+semantic IDs from the original prompt, retaining the boundaries and input
+length. Each batch runs twice with the same salt per row. Compare the
+variant files in order and check that the expected number of ranks is
+present.
+
+```bash
+cmp "$RESULTS/stock.ranks.variants" "$RESULTS/opt.ranks.variants"
+python - "$RESULTS/opt.ranks.variants" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+seen, winners = set(), set()
+total = 0
+for i, line in enumerate(Path(sys.argv[1]).read_text().splitlines()):
+    phase, keys, rows = json.loads(line)
+    assert phase == ("cold", "repeat")[i % 2] and len(keys) == len(rows) == 4
+    if i % 2:
+        assert keys == previous
+    else:
+        previous = keys
+    seen.update(keys)
+    for row in rows:
+        assert len(row) == 128
+        winners.add(tuple(row[0][0]))
+        total += len(row)
+assert len(seen) == 128 and total == 32768
+print(len(seen), "histories,", len(winners), "distinct winners,", total, "ranks")
+PY
+```
+
+These tests check agreement with the stock runner. Measuring recommendation
+quality requires a labeled evaluation set.

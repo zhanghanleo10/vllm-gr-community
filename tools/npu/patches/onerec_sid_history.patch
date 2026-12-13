@@ -1,0 +1,36 @@
+--- a/fullrank.py
++++ b/fullrank.py
+@@ -1146,17 +1146,27 @@
+         variant_file = os.environ["PARITY_OUT"] + ".variants"
+         seen = set()
+         with open(variant_file, "w") as out_file:
+-            for group_no in range(8):
++            for group_no in range(32):
+                 varied = []
+                 input_hashes = []
+                 for i in range(args.batch_size):
+                     idx = args.batch_size * group_no + i
+-                    header = tokenizer.encode(f"History {idx:04d}. " * (idx % 5 + 1),
+-                                              add_special_tokens=False)
++                    import random
++                    rng = random.Random(2026121300 + idx)
+                     ids = list(prompt_token_ids)
+-                    start = 768
+-                    assert start + len(header) < len(ids) - 32
+-                    ids[start:start + len(header)] = header
++                    beg = tokenizer.convert_tokens_to_ids("<|sid_begin|>")
++                    end = tokenizer.convert_tokens_to_ids("<|sid_end|>")
++                    starts = [
++                        j for j in range(len(ids) - 4)
++                        if ids[j] == beg and ids[j + 4] == end
++                    ]
++                    src = [ids[j + 1 : j + 4] for j in starts]
++                    assert len(starts) > 8 and len(set(map(tuple, src))) > 4
++                    pool = rng.sample(src, min(len(src), 2 + idx % 23))
++                    for j in starts:
++                        ids[j + 1 : j + 4] = rng.choice(pool)
++                    if idx == 0:
++                        print("SID_GROUPS", len(starts), len(set(map(tuple, src))), flush=True)
+                     digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+                     assert digest not in seen
+                     seen.add(digest)
