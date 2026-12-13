@@ -1,0 +1,65 @@
+--- a/fullrank.py
++++ b/fullrank.py
+@@ -489,6 +489,15 @@
+         outputs = _run_beam_call(llm, prompts, params)
+         npu.synchronize()
+         finished = time.perf_counter_ns()
++    # Serialize outside the fenced interval. Include all ranks and exact scores.
++    rows = [[[list(map(int, seq.tokens[-5:])), float(seq.cum_logprob).hex()]
++             for seq in out.sequences] for out in outputs]
++    with open(os.environ["PARITY_OUT"], "a") as f:
++        print(json.dumps(rows, separators=(",", ":")), file=f)
++    if not getattr(measure_request_canonical, "noted", False):
++        import sys
++        print("LOADED_ADAPTERS", sorted(k for k in sys.modules if k.endswith((".xllm_adapter", ".rec_metadata"))), flush=True)
++        measure_request_canonical.noted = True
+     cache_evidence = cache_measurements(observed, len(prompts))
+     if len(outputs) != len(prompts):
+         raise RuntimeError(f"expected {len(prompts)} offline output(s), received {len(outputs)}")
+@@ -1057,6 +1066,8 @@
+         v1_config=v1_config,
+     )
+
++    import vllm_gr
++    print("PROFILE_SOURCE", vllm_gr.__file__, flush=True)
+     with GRLLM(**engine_kwargs) as llm:
+         runner_classes = verify_npu_runner(llm)
+         print(f"Verified NPU Model Runner: {runner_classes}", flush=True)
+@@ -1130,6 +1141,37 @@
+             graph_execution = [{"unavailable": f"{type(exc).__name__}: {exc}"}]
+         if args.execution == "graph":
+             verify_graph_execution(graph_execution, args.batch_size, schedule, args.beam_width)
++
++        # Untimed state-refresh regression. Preserve the original last tokens.
++        variant_file = os.environ["PARITY_OUT"] + ".variants"
++        seen = set()
++        with open(variant_file, "w") as out_file:
++            for group_no in range(8):
++                varied = []
++                input_hashes = []
++                for i in range(args.batch_size):
++                    idx = args.batch_size * group_no + i
++                    header = tokenizer.encode(f"History {idx:04d}. " * (idx % 5 + 1),
++                                              add_special_tokens=False)
++                    ids = list(prompt_token_ids)
++                    start = 768
++                    assert start + len(header) < len(ids) - 32
++                    ids[start:start + len(header)] = header
++                    digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
++                    assert digest not in seen
++                    seen.add(digest)
++                    input_hashes.append(digest)
++                    varied.append({"prompt_token_ids": ids, "cache_salt": f"variant-{idx}"})
++                assert llm.reset_prefix_cache()
++                for phase in ("cold", "repeat"):
++                    data = _run_beam_call(llm, varied, params)
++                    _get_npu().synchronize()
++                    rows = [[[list(map(int, seq.tokens[-5:])), float(seq.cum_logprob).hex()]
++                             for seq in out.sequences] for out in data]
++                    assert len(rows) == args.batch_size and all(len(r) == 128 for r in rows)
++                    print(json.dumps([phase, input_hashes, rows], separators=(",", ":")),
++                          file=out_file)
++        print("VARIANT_INPUTS", len(seen), flush=True)
+
+     finished_at = datetime.now(timezone.utc)
+     fields = (

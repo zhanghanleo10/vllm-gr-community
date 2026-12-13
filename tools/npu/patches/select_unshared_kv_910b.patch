@@ -1,0 +1,62 @@
+--- a/xllm_ops/select_unshared_kv/op_kernel/select_unshared_kv.h
++++ b/xllm_ops/select_unshared_kv/op_kernel/select_unshared_kv.h
+@@ -206,4 +206,10 @@
+     }
+
++    __aicore__ inline void BindLayer(uint32_t layer, GlobalTensor<T1> &key, GlobalTensor<T1> &value)
++    {
++        key.SetGlobalBuffer(reinterpret_cast<__gm__ T1 *>(x_key_block_list.GetDataPtr<__gm__ uint8_t>(layer)));
++        value.SetGlobalBuffer(reinterpret_cast<__gm__ T1 *>(x_value_block_list.GetDataPtr<__gm__ uint8_t>(layer)));
++    }
++
+     __aicore__ inline void process()
+     {
+@@ -240,4 +246,48 @@
+                     uint32_t inner_offset = i * tiling_.copy_head_num_per_loop * tiling_.max_decode_step * tiling_.head_dim;
+                     uint64_t head_src_offset = beam_src_offset + inner_offset;
++
++                    // Each layer has disjoint storage. Load up to 16 source rows into
++                    // separate UB slices before allowing any core to overwrite a row.
++                    // Keep both sweep directions and copy the complete physical stride.
++                    constexpr uint32_t tile = 16;
++                    if (sizeof(T1) == 2 && tiling_.layer_num > 1 && copy_len > 0 &&
++                        copy_len % 16 == 0 && copy_len <= KEY_UB_LEN / sizeof(T1) / tile &&
++                        copy_len <= VALUE_UB_LEN / sizeof(T1) / tile) {
++                        for (uint32_t base = 0; base < tiling_.layer_num; base += tile) {
++                            uint32_t count = tiling_.layer_num - base;
++                            count = count < tile ? count : tile;
++                            if (beam_params.beam_token_num > 0) {
++                                SetFlag<HardEvent::MTE3_MTE2>(event_id_mte3_to_mte2);
++                                WaitFlag<HardEvent::MTE3_MTE2>(event_id_mte3_to_mte2);
++                                for (uint32_t j = 0; j < count; ++j) {
++                                    GlobalTensor<T1> kg, vg;
++                                    BindLayer(base + j, kg, vg);
++                                    DataCopy(key_ub_[j * copy_len], kg[head_src_offset], copy_len);
++                                    DataCopy(value_ub_[j * copy_len], vg[head_src_offset], copy_len);
++                                }
++                            }
++                            // Even idle cores must participate, including the last partial tile.
++                            CrossCoreSetFlag<0x0, PIPE_MTE2>(0x8);
++                            CrossCoreWaitFlag(0x8);
++                            if (beam_params.beam_token_num > 0) {
++                                SetFlag<HardEvent::MTE2_MTE3>(event_id_mte2_to_mte3);
++                                WaitFlag<HardEvent::MTE2_MTE3>(event_id_mte2_to_mte3);
++                                for (uint32_t j = 0; j < count; ++j) {
++                                    GlobalTensor<T1> kg, vg;
++                                    BindLayer(base + j, kg, vg);
++                                    for (int32_t k = 0; k < beam_params.beam_token_num; ++k) {
++                                        int32_t dst = beam_params.beam_inner_offset + k;
++                                        if (dst != src_beam_idx) {
++                                            uint64_t off = block_idx * block_batch_stride +
++                                                dst * tiling_.block_beam_stride + inner_offset;
++                                            DataCopy(kg[off], key_ub_[j * copy_len], copy_len);
++                                            DataCopy(vg[off], value_ub_[j * copy_len], copy_len);
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        continue;
++                    }
+
+                     for (size_t layer_idx = 0; layer_idx < tiling_.layer_num; layer_idx++) {
