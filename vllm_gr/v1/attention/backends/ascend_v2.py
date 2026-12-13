@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -14,6 +15,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
 )
+
+_PREFILL_KV = os.environ.get("VLLM_GR_TRITON_PREFILL_KV") == "1"
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.npu.v2.acl_graph import PrefillGraph
@@ -151,23 +154,31 @@ class AscendBeamAttentionImpl(AscendAttentionBackendImpl):
             )
         metadata = attn_metadata
         block_table = metadata.block_table
+        entry = metadata.graph_prefill
         if block_table is not None:
             if metadata.slot_mapping is None:
                 raise ValueError("Paged Ascend Beam Prefill requires a slot mapping")
             key_cache, value_cache = kv_cache[0], kv_cache[1]
-            torch_npu.npu_scatter_pa_kv_cache(
-                key=key.contiguous(),
-                value=value.contiguous(),
-                key_cache=key_cache,
-                value_cache=value_cache,
-                slot_mapping=metadata.slot_mapping.contiguous(),
-                cache_mode="Norm",
-            )
+            scattered = False
+            if _PREFILL_KV and entry is not None and entry.layout == "TND":
+                from vllm_gr.ops.npu.prefill_kv import try_prefill_kv
+
+                scattered = try_prefill_kv(
+                    key, value, key_cache, value_cache, metadata.slot_mapping
+                )
+            if not scattered:
+                torch_npu.npu_scatter_pa_kv_cache(
+                    key=key.contiguous(),
+                    value=value.contiguous(),
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    slot_mapping=metadata.slot_mapping.contiguous(),
+                    cache_mode="Norm",
+                )
             block_size = key_cache.shape[1]
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
 
-        entry = metadata.graph_prefill
         mask = metadata.causal_mask
         if mask is None:
             mask = create_causal_mask(query.device)
