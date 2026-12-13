@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Host checks for immutable Ascend forward inputs."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -10,6 +12,7 @@ from vllm_gr.v1.worker.npu.v2.forward_inputs import (
     make_decode_step_cache,
     make_prefill_cache,
 )
+from vllm_gr.v1.worker.npu.v2.input_batch import prepare_input_batch
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -74,3 +77,31 @@ def test_decode_positions_follow_order_and_schedule(monkeypatch: pytest.MonkeyPa
     assert cache(_DEVICE, (7, 3), (2, 1))[1][1].tolist() == [8, 4]
     assert cache(_DEVICE, (3, 7), (1, 2))[1][1].tolist() == [4, 4, 8, 8]
     assert cache.cache_info().currsize == 2
+
+
+@pytest.mark.parametrize("start", [0, 1, 127, 128, 129, 255, 256, 262])  # type: ignore[misc]
+def test_prefill_slots_follow_live_page_order(start: int) -> None:
+    prompt = list(range(263))
+    for pages in ([3, 0, 5, 1], [2, 5, 0, 4]):
+        req = SimpleNamespace(
+            req_id="request",
+            prefill_token_ids=prompt,
+            prompt_token_ids=prompt,
+            num_computed_tokens=start,
+            block_ids=(pages,),
+            replay_start=0,
+        )
+        count = len(prompt) - start
+        output = SimpleNamespace(
+            scheduled_new_reqs=[req],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+            finished_req_ids=set(),
+            num_scheduled_tokens={req.req_id: count},
+            total_num_scheduled_tokens=count,
+        )
+        _, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=6)
+        assert batch.slot_mapping == tuple(
+            pages[pos // 128] * 128 + pos % 128 for pos in range(start, len(prompt))
+        )
+        assert batch.block_tables == (tuple(pages[:3]),)
+        assert batch.token_ids == tuple(prompt[start:])

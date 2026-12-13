@@ -451,7 +451,16 @@ class AscendGraphManager:
         assert capture_stream is not None
         serving = torch.npu.current_stream()
         capture_stream.wait_stream(serving)
-        with torch.npu.stream(capture_stream):
+        with torch.npu.stream(capture_stream), ExitStack() as stack:
+            rotary = None
+            if (
+                os.getenv("VLLM_GR_TRITON_GRAPH_ROPE") == "1"
+                and entry.ids.numel() in (512, 4096)
+                and getattr(self.runner.model_config.hf_config, "model_type", None) == "qwen3"
+            ):
+                from vllm_gr.ops.npu.graph_rope import CaptureRoPE
+
+                rotary = stack.enter_context(CaptureRoPE())
             for _ in range(2):
                 self.runner._forward_hidden(entry.ids, entry.positions, metadata)
             capture_stream.synchronize()
@@ -461,6 +470,8 @@ class AscendGraphManager:
             try:
                 with torch.npu.graph(entry.graph, pool=self.pool, stream=capture_stream):
                     entry.output = self.runner._forward_hidden(entry.ids, entry.positions, metadata)
+                if rotary is not None:
+                    logger.info("GR graph RoPE rows=%d calls=%d", entry.ids.numel(), rotary.count)
             finally:
                 if isinstance(entry, PrefillGraph):
                     entry.capturing = False

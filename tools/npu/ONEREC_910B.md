@@ -3,7 +3,9 @@
 This experiment uses the V2 graph runner on a single Ascend 910B1. The reference
 is vllm-project/vllm-gr at `da17be75e399bddf5cbce8a2ef9bd452116f4216`.
 The host scheduler reuses the validated member order and builds rejection
-diagnostics lazily. All device fast paths below require explicit opt-in.
+diagnostics lazily. The V2 input builder expands contiguous slot ranges one
+KV page at a time, including partial pages and nonzero prefix offsets.
+All device fast paths below require explicit opt-in.
 
 ## Reproduce the device configuration
 
@@ -18,6 +20,7 @@ export VLLM_GR_NPU_PREFILL_INPUT_CACHE=1
 export VLLM_GR_NPU_DECODE_STEP_CACHE=1
 export VLLM_GR_TRITON_CACHE_APPEND=1
 export VLLM_GR_TRITON_PREFILL_KV=1
+export VLLM_GR_TRITON_GRAPH_ROPE=1
 export VLLM_GR_NPU_PROJECT_TO_SAMPLE=1
 ```
 
@@ -30,12 +33,26 @@ export VLLM_GR_NPU_PROJECT_TO_SAMPLE=1
 | Decode inputs | Reuse the first two step scalars and small prompt-length and position tensors keyed by lengths and width schedule. Update the bound step on FULL replay. |
 | Decode KV | Append strided BF16 projections directly during capture for B=1 or 4, W=128 and two suffix slots. |
 | Prefill KV | Scatter BF16 K/V words to live int32 slots for 512 or 4096 TND rows with eight KV heads of size 128. Preserve the FIA layout, mask and arithmetic. |
+| Graph RoPE | Process four live positions per Triton program during Qwen3 graph execution. The capture thread selects the kernel for 512 or 4096 contiguous BF16 rows, 16 query heads, eight KV heads and full NeoX rotation of size 128. Other layouts use the installed operator. |
 | LM head | Keep the linear projection, soft cap and scaling. Write padded logits into a compatible sample graph input. Requires sample graphs. |
 
 For the separate generic TopK test, `VLLM_GR_NPU_TOPK_8192=direct` enables one
 stable row sort for contiguous BF16 logits of shape [128, 8192] or [512, 8192],
 K=128 and tile size 4096. It preserves the two-tile FP32 normalization.
 This switch was unset for constrained OneRec measurements.
+
+The RoPE kernel reads the current position IDs on each replay. It computes
+both halves in FP32 and rounds on the BF16 store. To check graph replay
+against the installed Ascend operator, run the following in the candidate
+checkout on an allocated NPU.
+
+```bash
+python -m pytest -q tests/kernels/test_graph_rope_npu.py \
+    tests/v1/worker/test_ascend_forward_inputs_cpu.py
+```
+
+The `GR graph RoPE` log counts calls during two warmups and one capture.
+A matching 28-layer model reports 84 calls per captured graph.
 
 ## Optional native patch
 
