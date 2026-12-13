@@ -11,6 +11,7 @@ from vllm_gr.v1.worker.npu.v2.forward_inputs import (
     make_decode_input_cache,
     make_decode_step_cache,
     make_prefill_cache,
+    upload_prefill_frame,
 )
 from vllm_gr.v1.worker.npu.v2.input_batch import prepare_input_batch
 
@@ -105,3 +106,21 @@ def test_prefill_slots_follow_live_page_order(start: int) -> None:
         )
         assert batch.block_tables == (tuple(pages[:3]),)
         assert batch.token_ids == tuple(prompt[start:])
+
+
+@pytest.mark.parametrize("rows", [512, 4096])  # type: ignore[misc]
+def test_packed_prefill_inputs_are_live_and_do_not_overlap(rows: int) -> None:
+    ids = tuple(2**33 + i for i in range(rows))
+    slots = tuple(reversed(range(rows)))
+    tables = [(2, 7, 0), (5, 4, 3)]
+    tokens, locations, blocks = upload_prefill_frame(_DEVICE, ids, slots, tables)
+    assert tokens.dtype == torch.long
+    assert locations.dtype == blocks.dtype == torch.int32
+    other = upload_prefill_frame(_DEVICE, slots, tuple(range(rows)), tables[::-1])
+    assert other[0].tolist() == list(slots)
+    assert other[2].tolist() == [[5, 4, 3], [2, 7, 0]]
+    assert blocks.tolist() == [[2, 7, 0], [5, 4, 3]]
+    blocks.zero_()
+    assert locations.tolist() == list(slots)
+    locations.zero_()
+    assert tokens.tolist() == list(ids)

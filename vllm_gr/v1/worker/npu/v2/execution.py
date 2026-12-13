@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from time import perf_counter
@@ -25,7 +26,7 @@ from .acl_graph import AscendGraphManager
 from .beam_runner import AscendBeamExecution
 from .beam_state import advance_beams
 from .candidates import ProjectedConstraintBackend
-from .forward_inputs import make_prefill_cache
+from .forward_inputs import make_prefill_cache, upload_prefill_frame
 from .input_batch import prepare_input_batch
 from .kv_cache import BeamKVCache
 
@@ -485,16 +486,25 @@ class AscendBeamRuntime:
             self.requests = states
             return EagerStepOutput((), None)
         max_blocks = max(map(len, batch.block_tables))
-        block_table = torch.tensor(
-            [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables],
-            dtype=torch.int32,
-            device=self.device,
-        )
+        padded_tables = [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables]
+        token_ids: tuple[int, ...] | torch.Tensor = batch.token_ids
+        if (
+            os.getenv("VLLM_GR_NPU_PACK_PREFILL") == "1"
+            and prepare_prefix_table is not None
+            and self.device.type == "npu"
+            and len(batch.token_ids) in (512, 4096)
+            and cache.num_blocks * cache.block_size < 2**31
+        ):
+            token_ids, slots, block_table = upload_prefill_frame(
+                self.device, batch.token_ids, batch.slot_mapping, padded_tables
+            )
+        else:
+            block_table = torch.tensor(padded_tables, dtype=torch.int32, device=self.device)
+            slots = self._upload_ints(batch.slot_mapping, torch.int32)
         if prepare_prefix_table is not None:
             # The native Prefill table is already uploaded and maps the same
             # complete prompt pages that the following Beam Decode consumes.
             prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
-        slots = self._upload_ints(batch.slot_mapping, torch.int32)
         metadata = AscendAttentionMetadata(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
@@ -507,7 +517,7 @@ class AscendBeamRuntime:
             logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
             req_ids = output_request_ids
         logits = self._forward(
-            batch.token_ids,
+            token_ids,
             batch.positions,
             logits_indices,
             metadata,

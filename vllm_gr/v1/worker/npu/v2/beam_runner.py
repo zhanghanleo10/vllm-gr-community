@@ -245,7 +245,14 @@ class AscendBeamExecution:
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
         device = self.runner.device
-        self._temperatures = torch.tensor([params.temperature], dtype=torch.float32, device=device)
+        if os.getenv("VLLM_GR_NPU_PACK_PREFILL") == "1" and device.type == "npu":
+            self._temperatures = torch.full(
+                (1,), float(params.temperature), dtype=torch.float32, device=device
+            )
+        else:
+            self._temperatures = torch.tensor(
+                [params.temperature], dtype=torch.float32, device=device
+            )
         if params.max_tokens == 1:
             return
         # The shared stage contract freezes prompt lengths, logical order,
