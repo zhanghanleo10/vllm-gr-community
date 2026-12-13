@@ -46,12 +46,12 @@ class SampleGraphs:
     def _signature(self, owner, metadata, view, logits, temperatures):
         backend = owner._active_backend
         runner = owner.runner
-        manager = runner.graph_manager
+        manager = getattr(runner, "graph_manager", None)
         stage = metadata.stage_index
         batch = view.batch_size
         if (
             manager is None
-            or manager.capture_stream is None
+            or getattr(manager, "capture_stream", None) is None
             or backend is None
             or getattr(backend, "stage_vocab", None) is None
             or not owner.gr_config.npu_xllm_beam_decision

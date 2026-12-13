@@ -63,15 +63,32 @@ def try_rotate(positions, query, key, cache, head_size, rotary_dim, neox):
 
 
 class CaptureRoPE(TorchDispatchMode):
-    """Intercept only the standard seven-argument op on the capture thread."""
+    """Scope Q/K normalization and rotation to the capture thread."""
 
-    def __init__(self):
+    def __init__(self, *, qk_norm=False):
         super().__init__()
         packet = getattr(torch.ops.vllm, "npu_rotary_embedding", None)
         self._op = getattr(packet, "default", None)
         self.count = 0
+        self.norm_count = 0
+        self._norm_op = None
+        if qk_norm:
+            packet = getattr(torch.ops.npu, "npu_rms_norm", None)
+            op = getattr(packet, "default", None)
+            if op is not None:
+                params = op._schema.arguments
+                # Default-valued arguments can be omitted by the dispatcher.
+                if len(params) == 3 and params[2].default_value == 1e-6:
+                    self._norm_op = op
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is self._norm_op and not kwargs and len(args) == 2:
+            from .graph_qk_norm import try_qk_norm
+
+            result = try_qk_norm(*args)
+            if result is not None:
+                self.norm_count += 1
+                return result
         if func is self._op and not kwargs and len(args) == 7 and try_rotate(*args):
             self.count += 1
             return args[1], args[2]

@@ -59,3 +59,45 @@ def test_graph_rope_reads_live_positions(rows: int, dtype: torch.dtype) -> None:
             assert torch.equal(
                 actual.view(torch.int16).cpu(), expected.view_as(actual).view(torch.int16).cpu()
             )
+
+
+@pytest.mark.parametrize("rows", [512, 4096])
+@pytest.mark.parametrize("heads,offset", [(16, 0), (8, 16)])
+def test_graph_strided_qk_norm(rows: int, heads: int, offset: int) -> None:
+    npu = pytest.importorskip("torch_npu")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Ascend NPU is not available")
+
+    from vllm_gr.ops.npu.graph_qk_norm import try_qk_norm
+    from vllm_gr.ops.npu.graph_rope import CaptureRoPE
+
+    device = torch.device("npu", torch.npu.current_device())
+    packed = torch.randn(rows, 32, 128, device=device, dtype=torch.bfloat16)
+    view = packed[:, offset : offset + heads]
+    weight = torch.randn(128, device=device, dtype=torch.bfloat16)
+    assert try_qk_norm(view.contiguous(), weight) is None
+    assert try_qk_norm(view[:-1], weight) is None
+    assert try_qk_norm(view, weight.float()) is None
+    with CaptureRoPE(qk_norm=True) as mode:
+        npu.npu_rms_norm(view, weight, 1e-5)
+        assert mode.norm_count == 0
+        npu.npu_rms_norm(view, weight, 1e-6)
+        assert mode.norm_count == 1
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream), CaptureRoPE(qk_norm=True) as mode:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            result = npu.npu_rms_norm(view, weight, 1e-6)
+        assert mode.norm_count == 1
+    torch.npu.current_stream().wait_stream(stream)
+
+    for scale in (0.0, 0.01, 1.0, 10.0):
+        packed.normal_(0, scale)
+        weight.normal_()
+        expected = npu.npu_rms_norm(view, weight, 1e-6)
+        graph.replay()
+        for actual, ref in zip(result, expected, strict=True):
+            assert actual.shape == ref.shape and actual.dtype == ref.dtype
+            assert torch.equal(actual.cpu().view(torch.int16), ref.cpu().view(torch.int16))

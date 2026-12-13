@@ -17,10 +17,12 @@ export VLLM_GR_NPU_XLLM_ADAPTER=1
 export VLLM_GR_NPU_REC_METADATA=1
 export VLLM_GR_NPU_SAMPLE_GRAPH=1
 export VLLM_GR_NPU_PREFILL_INPUT_CACHE=1
+export VLLM_GR_NPU_PACK_PREFILL=1
 export VLLM_GR_NPU_DECODE_STEP_CACHE=1
 export VLLM_GR_TRITON_CACHE_APPEND=1
 export VLLM_GR_TRITON_PREFILL_KV=1
 export VLLM_GR_TRITON_GRAPH_ROPE=1
+export VLLM_GR_TRITON_QK_NORM=1
 export VLLM_GR_NPU_PROJECT_TO_SAMPLE=1
 ```
 
@@ -30,10 +32,12 @@ export VLLM_GR_NPU_PROJECT_TO_SAMPLE=1
 | Compact constraint metadata | Map local prefixes and global token IDs using integer kernels and the active table. |
 | Sample graphs | Capture three constrained decisions for BF16, B=4, W=K=128, root 0 and 128 returned sequences. Recheck the version, bank and workspace bindings on reuse. |
 | Prefill inputs | Cache two immutable position and row selections per runner. Token IDs, slots and page tables remain live. |
+| Prefill upload | Copy live int64 token IDs, int32 slots and the padded int32 block table in one pinned transfer for 512 or 4096 rows with a Beam prefix table and int32 slot capacity. Create the temperature scalar directly on device. |
 | Decode inputs | Reuse the first two step scalars and small prompt-length and position tensors keyed by lengths and width schedule. Update the bound step on FULL replay. |
 | Decode KV | Append strided BF16 projections directly during capture for B=1 or 4, W=128 and two suffix slots. |
 | Prefill KV | Scatter BF16 K/V words to live int32 slots for 512 or 4096 TND rows with eight KV heads of size 128. Preserve the FIA layout, mask and arithmetic. |
 | Graph RoPE | Process four live positions per Triton program during Qwen3 graph execution. The capture thread selects the kernel for 512 or 4096 contiguous BF16 rows, 16 query heads, eight KV heads and full NeoX rotation of size 128. Other layouts use the installed operator. |
+| Q/K RMSNorm | Read BF16 Q and K projections directly at stride (4096, 128, 1) with 16 or eight heads and epsilon 1e-6. Keep FP32 reduction and inverse RMS. Requires Graph RoPE. |
 | LM head | Keep the linear projection, soft cap and scaling. Write padded logits into a compatible sample graph input. Requires sample graphs. |
 
 For the separate generic TopK test, `VLLM_GR_NPU_TOPK_8192=direct` enables one
@@ -52,7 +56,9 @@ python -m pytest -q tests/kernels/test_graph_rope_npu.py \
 ```
 
 The `GR graph RoPE` log counts calls during two warmups and one capture.
-A matching 28-layer model reports 84 calls per captured graph.
+A matching 28-layer model with both flags enabled reports 84 rotations
+and 168 normalizations per captured graph. An unrecognized layout or
+non-default epsilon uses the installed normalization operator.
 
 ## Optional native patch
 
@@ -125,7 +131,16 @@ PYTHONPATH="$PWD:${PYTHONPATH:-}" python tools/npu/benchmark_prefill_kv.py \
     --pairs 200 --warmup 20 --out "$RESULTS/prefill.json"
 ```
 
-The isolated benchmark alternates graph replay order, checks full cache contents
+For a comparison across both run orders, concatenate the two 100-sample
+arrays for each arm and cache state before calculating percentiles. Check
+that each stock and candidate run has 100 batches with zero cached tokens
+per request on a miss and 896 on a hit. Use a separate diagnostic run with
+`--num-prompts 128 --diagnostic-prompts 32` to inspect stage timings.
+The stage events include execution and sampling within each stage. The
+host residual includes work outside those events. Use only the canonical
+wall-time samples for end-to-end comparisons.
+
+The isolated Prefill KV benchmark alternates graph replay order, checks full cache contents
 after page permutations and ragged writes, and reports NPU event and synchronized
 wall time across 28 layers. Its scope excludes FIA, the rest of the transformer
 and host scheduling.
