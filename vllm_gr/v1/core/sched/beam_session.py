@@ -63,6 +63,7 @@ class GRSessionState:
     user_kv: UserKVSessionState | None = None
     # EngineCore-private lifecycle state. These fields are excluded from the
     # constructor and never cross the Scheduler/Worker boundary.
+    _request_ids: tuple[str, ...] = field(init=False, repr=False)
     _next_dispatch_id: int = field(default=0, init=False, repr=False)
     _dispatch_records: dict[int, GRStageMetadata] = field(
         default_factory=dict, init=False, repr=False
@@ -79,9 +80,10 @@ class GRSessionState:
             raise ValueError("session_id must match the Beam batch_id")
         if not self.request.items:
             raise ValueError("Beam Search V1 batch must not be empty")
-        request_ids = self.request_ids
+        request_ids = tuple(item.request.request_id for item in self.request.items)
         if len(set(request_ids)) != len(request_ids):
             raise ValueError("Beam Search V1 batch request IDs must be unique")
+        self._request_ids = request_ids
         if self.max_decode_steps < 0:
             raise ValueError("max_decode_steps must be non-negative")
         if self.max_decode_steps != self.request.beam_params.max_tokens - 1:
@@ -103,7 +105,7 @@ class GRSessionState:
     @property
     def request_ids(self) -> tuple[str, ...]:
         """Stable caller-defined member order for every batch stage."""
-        return tuple(item.request.request_id for item in self.request.items)
+        return self._request_ids
 
     @property
     def batch_size(self) -> int:

@@ -291,7 +291,7 @@ def test_caller_formed_batch_is_one_ordered_scheduler_session() -> None:
     assert session.request_ids == ("session-0", "session-0:1")
     assert session.batch_size == 2
     assert metadata is not None
-    assert metadata.request_ids == session.request_ids
+    assert metadata.request_ids is session.request_ids
     assert metadata.num_prompt_tokens == 5
     assert metadata.num_prompt_tokens_by_request == (3, 2)
 
@@ -421,6 +421,45 @@ def test_caller_formed_batch_rejects_partial_native_schedule() -> None:
 
     with pytest.raises(RuntimeError, match="split an atomic GR batch stage"):
         attach_gr_stage_metadata(scheduler, _scheduler_output(), session)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("first_stage", "second_stage", "partial", "message"),
+    [
+        (0, 0, True, "partial Prefill"),
+        (0, 1, False, "crossed the Prefill/Decode stage boundary"),
+        (3, 3, False, "exceeds the effective generation budget"),
+        (1, 1, False, "nonconsecutive native progress"),
+    ],
+)
+def test_rejected_stage_reports_ordered_member_progress(
+    first_stage: int, second_stage: int, partial: bool, message: str
+) -> None:
+    scheduler = _scheduler()
+    scheduler.scheduler_config.max_num_seqs = 2
+    scheduler.requests["session-0"].num_computed_tokens += first_stage
+    scheduler.requests["session-0:1"] = SimpleNamespace(
+        request_id="session-0:1",
+        is_prefill_chunk=partial,
+        num_prompt_tokens=2,
+        num_computed_tokens=2 + second_stage,
+    )
+    session = _add_scheduled_session(scheduler, make_multi_batch_request())
+    output = SimpleNamespace(num_scheduled_tokens={"session-0:1": 2, "session-0": 3})
+
+    with pytest.raises(RuntimeError, match=message) as exc:
+        attach_gr_stage_metadata(scheduler, output, session)
+
+    progress = str(exc.value).split("progress=", 1)[1]
+    assert progress.index("'session-0'") < progress.index("'session-0:1'")
+    assert "'scheduled_tokens': 3" in progress
+    assert "'scheduled_tokens': 2" in progress
+    assert "'num_output_placeholders': 0" in progress
+    assert "'num_output_placeholders': None" in progress
+    assert f"'is_prefill_chunk': {partial}" in progress
+    assert session.issued_stages == 0
+    assert not session.worker_resources_allocated
 
 
 def test_session_rejects_native_chunked_prefill() -> None:

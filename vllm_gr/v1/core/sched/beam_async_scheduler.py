@@ -690,15 +690,29 @@ def can_issue_gr_stage(scheduler: Any, session: GRSessionState) -> bool:
     )
 
 
+def _stage_progress(
+    request_ids: tuple[str, ...], native_requests: tuple[Any, ...], scheduled: Mapping[str, int]
+) -> tuple[dict[str, Any], ...]:
+    """Collect per-member diagnostics only on a rejected native stage."""
+    return tuple(
+        {
+            "request_id": request_id,
+            "scheduled_tokens": scheduled[request_id],
+            "num_computed_tokens": native_request.num_computed_tokens,
+            "num_prompt_tokens": native_request.num_prompt_tokens,
+            "num_output_placeholders": getattr(native_request, "num_output_placeholders", None),
+            "is_prefill_chunk": bool(native_request.is_prefill_chunk),
+        }
+        for request_id, native_request in zip(request_ids, native_requests, strict=True)
+    )
+
+
 def attach_gr_stage_metadata(
     scheduler: Any, scheduler_output: Any, session: GRSessionState
 ) -> GRStageMetadata | None:
     request_ids = session.request_ids
-    scheduled_ids = tuple(
-        request_id
-        for request_id in request_ids
-        if request_id in scheduler_output.num_scheduled_tokens
-    )
+    scheduled = scheduler_output.num_scheduled_tokens
+    scheduled_ids = tuple(request_id for request_id in request_ids if request_id in scheduled)
     if not scheduled_ids:
         return None
     if scheduled_ids != request_ids:
@@ -707,8 +721,8 @@ def attach_gr_stage_metadata(
             "must be scheduled together: "
             f"session_id={session.session_id!r}, expected_ids={request_ids!r}, "
             f"scheduled_session_ids={scheduled_ids!r}, "
-            f"scheduled_output_ids={tuple(scheduler_output.num_scheduled_tokens)!r}, "
-            f"scheduled_tokens={dict(scheduler_output.num_scheduled_tokens)!r}"
+            f"scheduled_output_ids={tuple(scheduled)!r}, "
+            f"scheduled_tokens={dict(scheduled)!r}"
         )
     native_requests = tuple(scheduler.requests.get(request_id) for request_id in request_ids)
     if any(native_request is None for native_request in native_requests):
@@ -716,22 +730,11 @@ def attach_gr_stage_metadata(
     if not can_issue_gr_stage(scheduler, session):
         raise RuntimeError("native Scheduler selected a blocked Asynchronous scheduling dispatch")
 
-    progress = tuple(
-        {
-            "request_id": request_id,
-            "scheduled_tokens": scheduler_output.num_scheduled_tokens[request_id],
-            "num_computed_tokens": native_request.num_computed_tokens,
-            "num_prompt_tokens": native_request.num_prompt_tokens,
-            "num_output_placeholders": getattr(native_request, "num_output_placeholders", None),
-            "is_prefill_chunk": bool(native_request.is_prefill_chunk),
-        }
-        for request_id, native_request in zip(request_ids, native_requests, strict=True)
-    )
-    prefill_states = tuple(item["is_prefill_chunk"] for item in progress)
-    if any(prefill_states):
+    if any(request.is_prefill_chunk for request in native_requests):
         raise RuntimeError(
             "beam_search cannot schedule partial Prefill or recompute: "
-            f"session_id={session.session_id!r}, progress={progress!r}"
+            f"session_id={session.session_id!r}, "
+            f"progress={_stage_progress(request_ids, native_requests, scheduled)!r}"
         )
     dispatch_id = session._next_dispatch_id
     # Native _update_after_schedule already advanced this extent, independently
@@ -744,8 +747,9 @@ def attach_gr_stage_metadata(
         raise RuntimeError(
             "GR batch members crossed the Prefill/Decode stage boundary: "
             f"session_id={session.session_id!r}, dispatch_id={dispatch_id}, "
-            f"scheduled_output_ids={tuple(scheduler_output.num_scheduled_tokens)!r}, "
-            f"stage_indices={stage_indices!r}, progress={progress!r}"
+            f"scheduled_output_ids={tuple(scheduled)!r}, "
+            f"stage_indices={stage_indices!r}, "
+            f"progress={_stage_progress(request_ids, native_requests, scheduled)!r}"
         )
     stage_index = stage_indices[0]
     if not 0 <= stage_index < session.total_stages:
@@ -753,7 +757,7 @@ def attach_gr_stage_metadata(
             "native GR stage exceeds the effective generation budget: "
             f"session_id={session.session_id!r}, dispatch_id={dispatch_id}, "
             f"stage_index={stage_index}, total_stages={session.total_stages}, "
-            f"progress={progress!r}"
+            f"progress={_stage_progress(request_ids, native_requests, scheduled)!r}"
         )
     previous = session.latest_device_state
     expected_previous = (
@@ -765,11 +769,12 @@ def attach_gr_stage_metadata(
             f"session_id={session.session_id!r}, dispatch_id={dispatch_id}, "
             f"stage_index={stage_index}, previous={previous!r}, "
             f"expected_previous={expected_previous!r}, "
-            f"scheduled_output_ids={tuple(scheduler_output.num_scheduled_tokens)!r}, "
+            f"scheduled_output_ids={tuple(scheduled)!r}, "
             f"session_request_ids={request_ids!r}, "
             f"in_flight_dispatches={tuple(sorted(session._in_flight_dispatches))!r}, "
             f"issued_stages={session.issued_stages}, "
-            f"completed_stages={session.completed_stages}, progress={progress!r}"
+            f"completed_stages={session.completed_stages}, "
+            f"progress={_stage_progress(request_ids, native_requests, scheduled)!r}"
         )
     kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
     user_kv = session.user_kv
@@ -824,7 +829,7 @@ def attach_gr_stage_metadata(
         kind=kind,
         decode_step=None if kind == GRStageKind.PREFILL else stage_index - 1,
         is_last_stage=stage_index == session.total_stages - 1,
-        input_device_state=session.latest_device_state,
+        input_device_state=previous,
         output_device_state=output_state,
         beam_params=session.request.beam_params,
         output_options=session.request.output_options,
