@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,9 @@ import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+
+
+_USE_XLLM_ADAPTER = os.getenv("VLLM_GR_NPU_XLLM_ADAPTER") == "1"
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,68 @@ def advance_beams(
 
 
 def advance_beams_xllm(
+    previous: BeamState,
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    result_width: int,
+    workspace: BeamAdvanceWorkspace,
+    kv_slots: torch.Tensor,
+    suffix: PackedSuffixKV | None,
+) -> BeamState:
+    """Run the fixed-width xLLM decision and consume its grouping before Decode."""
+    if suffix is not None and result_width != previous.width:
+        raise ValueError("xLLM KV grouping requires the full input width")
+    if (
+        not _USE_XLLM_ADAPTER
+        or token_ids.device.type != "npu"
+        or token_ids.dtype != torch.int32
+        or logprobs.dtype != torch.float32
+        or valid_mask.dtype != torch.bool
+        or (previous.batch_size, previous.width) not in ((1, 128), (2, 64), (4, 64), (4, 128))
+        or token_ids.shape != (previous.batch_size * previous.width, previous.width)
+        or valid_mask.shape != token_ids.shape
+        or logprobs.shape != token_ids.shape
+        or not (
+            logprobs.device == valid_mask.device == token_ids.device == previous.sequences.device
+        )
+        or result_width not in (previous.width, previous.width // 2)
+        or previous.steps not in (1, 2)
+    ):
+        return _advance_beams_eager(
+            previous,
+            token_ids,
+            logprobs,
+            valid_mask,
+            result_width=result_width,
+            workspace=workspace,
+            kv_slots=kv_slots,
+            suffix=suffix,
+        )
+    from vllm_gr.ops.npu import beam_ops
+    from vllm_gr.ops.npu.xllm_adapter import pack_xllm, unpack_xllm
+
+    steps = previous.steps
+    inputs = pack_xllm(previous, token_ids, logprobs, valid_mask, workspace)
+    prefix = None
+    if suffix is None:
+        _, indices, selected_scores, sequences = beam_ops.beam_search_rec_final_select(
+            *inputs, steps, result_width
+        )
+    else:
+        _, indices, selected_scores, prefix, sequences = beam_ops.beam_search_group(
+            *inputs, steps, result_width
+        )
+    sequences_out, scores, history, valid, parents, counts = unpack_xllm(
+        previous, indices, selected_scores, sequences, prefix, result_width, workspace
+    )
+    if suffix is not None:
+        suffix.reorder_xllm(parents, counts, kv_slots, steps)
+    return BeamState(sequences_out, scores, history, valid)
+
+
+def _advance_beams_eager(
     previous: BeamState,
     token_ids: torch.Tensor,
     logprobs: torch.Tensor,

@@ -2,12 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Tiled NPU Beam selection with full-vocabulary FP32 normalization."""
 
+import os
 from functools import lru_cache
 from math import prod
 
 import torch
 import triton
 import triton.language as tl
+
+_TOPK_8192 = os.getenv("VLLM_GR_NPU_TOPK_8192", "off")
+
+
+def _direct_8192(logits, top_k, tile):
+    return (
+        _TOPK_8192 == "direct"
+        and tile == 4096
+        and top_k == 128
+        and logits.shape in ((128, 8192), (512, 8192))
+        and logits.dtype == torch.bfloat16
+        and logits.is_contiguous()
+    )
 
 
 @lru_cache(maxsize=None)
@@ -103,6 +117,7 @@ def _finalize(
     OUT_BLOCK: tl.constexpr,
     KEEP: tl.constexpr,
     BLOCK: tl.constexpr,
+    DIRECT: tl.constexpr,
 ):
     row = tl.program_id(0)
     t = tl.arange(0, SUM_BLOCK)
@@ -116,14 +131,16 @@ def _finalize(
     k = tl.arange(0, OUT_BLOCK)
     raw = tl.load(values + row * CANDIDATES + k, mask=k < COUNT, other=-float("inf"))
     pos = tl.load(order + row * CANDIDATES + k, mask=k < COUNT, other=0).to(tl.int32)
-    tile = pos // KEEP
-    local_rank = pos % KEEP
-    # Avoid a separate compact-ID copy/offset tensor. The merge index points
-    # directly into the retained prefix of the corresponding local tile.
-    ids = tl.load(
-        local_indices + (row * TILES + tile) * BLOCK + local_rank, mask=k < COUNT, other=0
-    ).to(tl.int32)
-    ids = ids + tile * BLOCK
+    if DIRECT:
+        # A direct row sort already returns vocabulary indices.
+        ids = pos
+    else:
+        tile = pos // KEEP
+        local_rank = pos % KEEP
+        ids = tl.load(
+            local_indices + (row * TILES + tile) * BLOCK + local_rank, mask=k < COUNT, other=0
+        ).to(tl.int32)
+        ids = ids + tile * BLOCK
     scored = _scale(raw, max_raw, temp)
     valid = (k < COUNT) & (scored == scored) & (tl.abs(scored) < float("inf"))
     prob = tl.where(valid, scored - normalizer, -float("inf"))
@@ -205,6 +222,11 @@ def select_npu_candidates(
     count = min(top_k, vocab)
     tiles = triton.cdiv(vocab, tile)
     keep = triton.next_power_of_2(min(count, tile))
+    direct = _direct_8192(logits, top_k, tile)
+    if direct:
+        # A full stable row sort already returns vocabulary IDs. Preserve
+        # the two original 4096-wide tiles for the FP32 normalizer below.
+        keep = tile
     device = logits.device
     cores = min(
         _cores(device.index if device.index is not None else torch.npu.current_device()),
@@ -215,15 +237,23 @@ def select_npu_candidates(
     local_values = workspace.view(workspace.local_values, rows, tiles, tile)
     local_indices = workspace.view(workspace.local_indices, rows, tiles, tile)
     _mask_raw[(cores,)](logits, padded, rows, vocab, si, sv, tiles, tile, cores)
-    torch.sort(padded, dim=-1, descending=True, stable=True, out=(local_values, local_indices))
-    # Stable local order followed by tile-ID order gives the exact global
-    # lower-token-ID tie break. Compact only scores for the global merge.
-    compact = workspace.view(workspace.compact_values, rows, tiles, keep)
-    compact.copy_(local_values[:, :, :keep])
-    cand = tiles * keep
-    values = workspace.view(workspace.merge_values, rows, cand)
-    order = workspace.view(workspace.merge_indices, rows, cand)
-    torch.sort(compact.view(rows, cand), dim=-1, descending=True, stable=True, out=(values, order))
+    if direct:
+        # Preserve vocabulary order for ties and sort the entire row once.
+        cand = tiles * tile
+        sort_input = padded.view(rows, cand)
+        values = local_values.view(rows, cand)
+        order = local_indices.view(rows, cand)
+    else:
+        torch.sort(padded, dim=-1, descending=True, stable=True, out=(local_values, local_indices))
+        # Stable local order followed by tile-ID order gives the exact global
+        # lower-token-ID tie break. Compact only scores for the global merge.
+        compact = workspace.view(workspace.compact_values, rows, tiles, keep)
+        compact.copy_(local_values[:, :, :keep])
+        cand = tiles * keep
+        sort_input = compact.view(rows, cand)
+        values = workspace.view(workspace.merge_values, rows, cand)
+        order = workspace.view(workspace.merge_indices, rows, cand)
+    torch.sort(sort_input, dim=-1, descending=True, stable=True, out=(values, order))
     sums = workspace.view(workspace.sums, rows, tiles)
     temp_stride = 0 if temperatures.numel() == 1 else temperatures.stride(0)
     _normalizer_sum[(cores,)](
@@ -263,5 +293,6 @@ def select_npu_candidates(
         triton.next_power_of_2(top_k),
         keep,
         tile,
+        direct,
     )
     return ids, probs, valid

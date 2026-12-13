@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from vllm_gr.ops.npu import beam_ops
 from vllm_gr.ops.npu._xllm_loader import has_op
 
 DECODE_MODE = "xllm"
+_TRITON_CACHE = os.getenv("VLLM_GR_TRITON_CACHE_APPEND", "0") == "1"
 
 
 def is_available() -> bool:
@@ -71,14 +74,20 @@ def decode(
         if beam_slots is not None
         else torch.arange(batch, dtype=torch.int32, device=query.device)
     )
-    beam_ops.cache_unshared_kv(
-        suffix_k,
-        suffix_v,
-        key.contiguous(),
-        value.contiguous(),
-        slots,
-        step,
-    )
+    appended = False
+    if _TRITON_CACHE:
+        from vllm_gr.ops.npu.cache_append import append_for_capture
+
+        appended = append_for_capture(suffix_k, suffix_v, key, value, slots, step)
+    if not appended:
+        beam_ops.cache_unshared_kv(
+            suffix_k,
+            suffix_v,
+            key.contiguous(),
+            value.contiguous(),
+            slots,
+            step,
+        )
 
     return beam_ops.x_attention(
         query.contiguous(),

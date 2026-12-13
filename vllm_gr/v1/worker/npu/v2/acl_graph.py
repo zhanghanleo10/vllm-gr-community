@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -485,7 +486,13 @@ class AscendGraphManager:
             bank,
         )
         self.decode[(batch, width)] = entry
-        self._capture(entry, metadata)
+        if os.environ.get("VLLM_GR_TRITON_CACHE_APPEND") == "1":
+            from vllm_gr.ops.npu.cache_append import capture_append
+
+            with capture_append():
+                self._capture(entry, metadata)
+        else:
+            self._capture(entry, metadata)
 
     def _capture_prefill(
         self, layout, total, batch, *, shared_workspaces: list[torch.Tensor] | None = None

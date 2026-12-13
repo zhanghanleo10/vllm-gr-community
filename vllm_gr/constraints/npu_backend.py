@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 
 
 _BackendState = BackendState
+_USE_REC_METADATA = os.environ.get("VLLM_GR_NPU_REC_METADATA") == "1"
 
 
 class NPUConstraintBackend:
@@ -170,8 +172,25 @@ class NPUConstraintBackend:
         # The fused operator consumes [B, W, max_steps]. A singleton W is a
         # zero-copy view of the public flat [rows, 3] Backend metadata.
         prefixes = metadata.prefix_token_ids
+        queries = None
         if stage_vocab is not None:
-            prefixes = stage_vocab.local_prefixes(prefixes, metadata.current_step)
+            if (
+                _USE_REC_METADATA
+                and logits.device.type == "npu"
+                and metadata.current_step in (1, 2)
+                and metadata.top_k <= 256
+                and prefixes.is_contiguous()
+                and prefixes.shape[0] <= 65536
+                and stage_vocab.vocab_size <= 46340  # Compact pair keys fit int32.
+                and op_tables[3].numel() > 0
+            ):
+                from vllm_gr.ops.npu import rec_metadata
+
+                prefixes, queries = rec_metadata.prepare(
+                    prefixes, stage_vocab, metadata.current_step
+                )
+            else:
+                prefixes = stage_vocab.local_prefixes(prefixes, metadata.current_step)
         sequence_group = prefixes.unsqueeze(1)
         # The fused kernel's bf16 load path reads stale unified-buffer data on
         # ascend910b and produces garbage logprobs, while its fp32 path is
@@ -188,16 +207,22 @@ class NPUConstraintBackend:
             self._info.table_metadata.max_prefix1_degree,
             self._info.table_metadata.max_prefix2_degree,
         )
-        valid_counts = constraint_candidate_counts(
-            metadata.prefix_token_ids,
-            tables[0],
-            tables[1],
-            tables[3],
-            tables[4],
-            current_step=metadata.current_step,
-            vocab_size=self._info.table_metadata.vocab_size,
-        )
-        valid_mask = valid_mask_from_counts(valid_counts, metadata.top_k)
+        if queries is not None:
+            # Validate raw xLLM outputs before passing any to the ID mapping kernel.
+            valid_mask = torch.empty(
+                (logits.shape[0], metadata.top_k), device=logits.device, dtype=torch.bool
+            )
+        else:
+            valid_counts = constraint_candidate_counts(
+                metadata.prefix_token_ids,
+                tables[0],
+                tables[1],
+                tables[3],
+                tables[4],
+                current_step=metadata.current_step,
+                vocab_size=self._info.table_metadata.vocab_size,
+            )
+            valid_mask = valid_mask_from_counts(valid_counts, metadata.top_k)
         output = build_constraint_output(
             token_ids,
             logprobs,
@@ -206,10 +231,21 @@ class NPUConstraintBackend:
             top_k=metadata.top_k,
         )
         if stage_vocab is not None:
-            return ConstraintOutput(
-                token_ids=stage_vocab.global_tokens(
+            if queries is not None:
+                mapped = rec_metadata.finalize(
+                    output.token_ids,
+                    valid_mask,
+                    queries,
+                    op_tables,
+                    stage_vocab,
+                    metadata.current_step,
+                )
+            else:
+                mapped = stage_vocab.global_tokens(
                     output.token_ids, valid_mask, metadata.current_step
-                ),
+                )
+            return ConstraintOutput(
+                token_ids=mapped,
                 logprobs=output.logprobs,
                 valid_mask=valid_mask,
             )
