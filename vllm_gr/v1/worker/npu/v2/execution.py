@@ -25,6 +25,7 @@ from .acl_graph import AscendGraphManager
 from .beam_runner import AscendBeamExecution
 from .beam_state import advance_beams
 from .candidates import ProjectedConstraintBackend
+from .forward_inputs import make_prefill_cache
 from .input_batch import prepare_input_batch
 from .kv_cache import BeamKVCache
 
@@ -64,6 +65,7 @@ class AscendBeamRuntime:
         self.beam_workspace = None
         self.candidate_workspace = None
         self._causal_mask = None
+        self._prefill_cache = make_prefill_cache()
 
     @property
     def model_config(self):
@@ -233,6 +235,8 @@ class AscendBeamRuntime:
         self.kv_cache = BeamKVCache(config, caches, physical_blocks)
 
     def release_cache(self):
+        if self._prefill_cache is not None:
+            self._prefill_cache.cache_clear()
         if self.graph_manager is not None:
             self.graph_manager.close()
         self.kv_cache = None
@@ -374,17 +378,32 @@ class AscendBeamRuntime:
             if isinstance(token_ids, torch.Tensor)
             else self._upload_ints(token_ids, torch.long)
         )
-        position_ids = (
-            positions.to(device=self.device, dtype=torch.long)
-            if isinstance(positions, torch.Tensor)
-            else self._upload_ints(positions, torch.long)
-        )
         all_rows = len(logits_indices) == len(input_ids) and all(
             row == i for i, row in enumerate(logits_indices)
         )
-        indices = (
-            None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
-        )
+        if (
+            self._prefill_cache is not None
+            and isinstance(metadata, AscendAttentionMetadata)
+            and isinstance(positions, tuple)
+            and len(positions) < _BULK_UPLOAD_MIN_ELEMENTS
+            and self.graph_manager is not None
+            and self.beam_execution is not None
+            and self.beam_execution.session is not None
+        ):
+            position_ids, indices = self._prefill_cache(
+                self.device, positions, None if all_rows else logits_indices
+            )
+        else:
+            position_ids = (
+                positions.to(device=self.device, dtype=torch.long)
+                if isinstance(positions, torch.Tensor)
+                else self._upload_ints(positions, torch.long)
+            )
+            indices = (
+                None
+                if all_rows
+                else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
+            )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = None
             graph = self.graph_manager

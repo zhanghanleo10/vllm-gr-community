@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -35,6 +37,11 @@ from .candidates import (
     select_sid_stage_candidates,
     select_unconstrained_candidates,
 )
+from .forward_inputs import (
+    decode_inputs,
+    make_decode_input_cache,
+    make_decode_step_cache,
+)
 
 
 def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
@@ -51,6 +58,11 @@ def _logical_output(ids=(), *, rejected=False):
 
 class AscendBeamExecution:
     def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+        self._sample_graphs = None
+        if os.environ.get("VLLM_GR_NPU_SAMPLE_GRAPH") == "1":
+            from .sample_graph import SampleGraphs
+
+            self._sample_graphs = SampleGraphs()
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -86,6 +98,8 @@ class AscendBeamExecution:
         self._temperatures = None
         self._prefix_lens = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
+        self._decode_step_cache = make_decode_step_cache()
+        self._decode_input_cache = make_decode_input_cache()
         self._decode_step_tensor = None
         self._beam_slots = None
         self._prompt_block_rows = ()
@@ -115,6 +129,8 @@ class AscendBeamExecution:
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
         self.assert_drained()
+        if self._sample_graphs is not None:
+            self._sample_graphs.clear()
         if not self.stage_lm_head:
             return
         if isinstance(self.constraint_backend, VersionedConstraintTable):
@@ -194,7 +210,7 @@ class AscendBeamExecution:
                 result = self.runner.execute_step(
                     frame,
                     decode_token_ids={},
-                    logits_projection=self._projection(metadata.stage_index),
+                    logits_projection=self._projection(metadata, view),
                     output_request_ids=view.request_ids,
                     prepare_prefix_table=(
                         self._prepare_prefix_table if self._prefix_lens is not None else None
@@ -235,15 +251,17 @@ class AscendBeamExecution:
         # The shared stage contract freezes prompt lengths, logical order,
         # temperature and the per-stage width schedule for this session.
         lengths = view.num_prompt_tokens_by_request
-        self._prefix_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
         widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
-        positions: list[tuple[int, ...]] = [
-            tuple(p + step for p in lengths for _ in range(width))
-            for step, width in enumerate(widths[: params.max_tokens - 1])
-        ]
-        self._decode_positions = torch.tensor(
-            tuple(p for stage in positions for p in stage), dtype=torch.long, device=device
-        ).split(tuple(map(len, positions)))
+        schedule = tuple(widths[: params.max_tokens - 1])
+        load = decode_inputs
+        if (
+            self._decode_input_cache is not None
+            and len(lengths) <= 4
+            and len(schedule) == 2
+            and max(schedule) <= 128
+        ):
+            load = self._decode_input_cache
+        self._prefix_lens, self._decode_positions = load(device, tuple(lengths), schedule)
 
     def _prepare_prefix_table(self, req_ids, rows, table):
         # Native Prefill uses its own scheduled order. Reuse the same device
@@ -270,7 +288,7 @@ class AscendBeamExecution:
             self._prompt_block_rows = rows
         return self._decode_block_table
 
-    def _projection(self, stage_index):
+    def _projection(self, metadata, view):
         if not self.stage_lm_head:
             return None
         projection = (
@@ -280,7 +298,10 @@ class AscendBeamExecution:
         )
         if projection is None:
             return None
-        return lambda hidden: projection.compute_logits(hidden, stage_index)
+        graphs = self._sample_graphs
+        if graphs is not None and graphs.project_to_sample and self._active_backend is not None:
+            return lambda hidden: graphs.project(self, metadata, view, projection, hidden)
+        return lambda hidden: projection.compute_logits(hidden, metadata.stage_index)
 
     def _suffix_bank(self, batch, width, steps):
         graph = self.runner.graph_manager
@@ -333,8 +354,11 @@ class AscendBeamExecution:
                 self._beam_slots = torch.arange(
                     runner.beam_workspace.max_batch_size, dtype=torch.int32, device=runner.device
                 )
-            self._decode_step_tensor.fill_(step + 1)
-            step_tensor = self._decode_step_tensor
+            if self._decode_step_cache is not None and step in (0, 1):
+                step_tensor = self._decode_step_cache(runner.device, step)
+            else:
+                self._decode_step_tensor.fill_(step + 1)
+                step_tensor = self._decode_step_tensor
             assert self._beam_slots is not None
             beam_slots = self._beam_slots[:batch]
         from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
@@ -355,7 +379,7 @@ class AscendBeamExecution:
             positions,
             tuple(range(batch * width)),
             attn,
-            logits_projection=self._projection(metadata.stage_index),
+            logits_projection=self._projection(metadata, view),
             require_full_decode=metadata.user_kv_managed,
         )
         runner.requests = states
@@ -384,7 +408,18 @@ class AscendBeamExecution:
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
             )
-        temperatures = self._temperatures
+        graphs = self._sample_graphs
+        if graphs is None:
+            self.beams = self._decide(metadata, view, logits, self._temperatures)
+        else:
+            self.beams = graphs.run(self, metadata, view, logits, self._temperatures)
+        self.previous = metadata
+        output = _logical_output(view.request_ids)
+        if metadata.is_last_stage:
+            return self._terminal(metadata, view, output)
+        return attach_stage_receipt(output, metadata)
+
+    def _decide(self, metadata, view, logits, temperatures, *, probe=False):
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -418,12 +453,12 @@ class AscendBeamExecution:
                 workspace=self.runner.candidate_workspace,
             )
 
-        self.beams = self._advance(metadata, view, candidates)
-        self.previous = metadata
-        output = _logical_output(view.request_ids)
-        if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
-        return attach_stage_receipt(output, metadata)
+        if probe:
+            native = not metadata.stage_index or (
+                self._xllm_result_width(metadata, view, candidates) == view.output_width
+            )
+            return self._advance(metadata, view, candidates), native
+        return self._advance(metadata, view, candidates)
 
     def _xllm_result_width(self, metadata, view, candidates) -> int | None:
         if (
@@ -655,6 +690,12 @@ class AscendBeamExecution:
         if self.session is not None or self._terminal_pending is not None:
             self._release()
         self.sid_vocab = None
+        if self._decode_step_cache is not None:
+            self._decode_step_cache.cache_clear()
+        if self._decode_input_cache is not None:
+            self._decode_input_cache.cache_clear()
+        if self._sample_graphs is not None:
+            self._sample_graphs.clear()
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

@@ -197,7 +197,13 @@ class StageProjection:
             soft_cap=processor.soft_cap,
         )
 
-    def compute_logits(self, hidden_states: torch.Tensor, stage_index: int) -> torch.Tensor:
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        stage_index: int,
+        *,
+        sample_buffer: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if stage_index not in (0, 1, 2):
             raise ValueError("projection stage index must be 0, 1, or 2")
         logits = F.linear(
@@ -207,6 +213,19 @@ class StageProjection:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:
             logits *= self.scale
+        if sample_buffer is not None:
+            target, tail = sample_buffer
+            # Keep the exact GEMM geometry and processor arithmetic. Only the
+            # placement of the mandatory -inf padding changes on this path.
+            if (
+                logits.ndim == 2
+                and target.shape == (logits.shape[0], self.vocab_size)
+                and tail.shape == (logits.shape[0], self.vocab_size - logits.shape[1])
+                and target.device == tail.device == logits.device
+                and target.dtype == tail.dtype == logits.dtype
+                and not torch.is_grad_enabled()
+            ):
+                return torch.cat((logits, tail), dim=-1, out=target)
         return F.pad(logits, (0, self.vocab_size - logits.shape[-1]), value=-float("inf"))
 
     def close(self) -> None:
