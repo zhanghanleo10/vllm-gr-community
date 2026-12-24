@@ -46,7 +46,7 @@
 | FullState | 每个 Beam 保存完整递推状态的参考实现，本文只作为对照基准。 |
 | ReplaySSM | vLLM 上游按 request 管理 GDN 状态的实现，不跨 Beam 共享历史。 |
 | ordered / projection / compact 回放 | 同一回放数学的三种实现：严格按原生运算顺序、投影向量化、压缩记录精度。 |
-| 对照基准（对照基准） | 用于验证 OneLA 正确性的 FullState 参考路径。 |
+| 对照基准（oracle） | 用于验证 OneLA 正确性的 FullState 参考路径。 |
 | ring | 固定大小的循环缓冲区；本文 raw QKV 记录只保留最近 3~4 步。 |
 | log | 只追加的记录数组；本文 GTR log 保留全部 Decode 步。 |
 
