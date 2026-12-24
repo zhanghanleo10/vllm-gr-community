@@ -265,6 +265,187 @@ Porting to vLLM 0.36.0rc1 requires revalidation or adaptation of:
   policy.
 - Keep a FullState path as the regression oracle in addition to OneLA.
 
+## Detailed design
+
+### State layouts and sizing
+
+All OneLA storage is owned by the GR session and laid out per request so a
+batch of up to eight prompts can execute independently.
+
+| Buffer | Layout per request | Dtype | Size per layer and beam |
+| --- | --- | --- | --- |
+| `S_ctx` | `[layers, 16, 128, 128]`, packed as high and low BF16 planes | BF16 pair | 64 KiB per beam-equivalent request slot |
+| Prompt convolution tail | `[layers, 6144, 3]` copied from native `conv_state` | BF16 | Once per request |
+| GTR log | `[layers, steps, rows, 16, (1 + 128 + 128)]`; about 4128 BF16 values per layer and beam | BF16 | About 8 KiB per step |
+| Raw QKV ring | `[layers, ring, rows, 6144]` | BF16 | 12 KiB per step; three or four steps retained |
+| Ancestry | Existing parent history or compact slot table for the retained steps | int32 | Small metadata |
+
+Sizing notes:
+
+- `S_ctx` is a single FP32 state per request and GDN layer. Packing it into
+  two BF16 planes keeps the prompt snapshot compact without discarding the
+  low bits needed by long prompts.
+- GTR records are append-only and retained for every Decode step because
+  projection replay walks the full ancestry chain.
+- Raw QKV records are only read for the last three ancestral frames, so the
+  first implementation can keep a fixed ring. A tiered overflow allocation
+  can be added when long outputs are required.
+- Row masks distinguish active beams; inactive rows are neither written nor
+  replayed.
+
+### Replay mathematics
+
+For one request, GDN layer and value head, the current step with query
+`q_t`, key `k_t` and value `v_t` proceeds as follows.
+
+1. Normalize `q_t` and `k_t` with the model's L2 norm and epsilon, scale `q_t`
+   by `1 / sqrt(d_k)`, and apply the width-4 causal convolution to the raw
+   QKV frames `raw_{t-3..t}` followed by SiLU.
+2. Initialize the two projection accumulators from the shared state:
+   `u_q = S_ctx q_t`, `u_k = S_ctx k_t`.
+3. Walk the ancestral GTRs from oldest to newest. For each record
+   `r_j = (alpha_j, delta_j, k_j)`:
+   `u_q = alpha_j * u_q + delta_j * (k_j^T q_t)` and
+   `u_k = alpha_j * u_k + delta_j * (k_j^T k_t)`.
+4. Compute the current transition and output:
+   `delta_t = beta_t * (v_t - alpha_t * u_k)` and
+   `o_t = alpha_t * u_q + delta_t * (k_t^T q_t)`.
+5. Append `r_t = (alpha_t, delta_t, k_t)` to the GTR log and the current
+   raw QKV vector to the raw ring.
+
+The kernel must match the native GDN gate arithmetic and rounding order.
+Ordered replay follows the native operation order first; projection and
+compact replay are performance variants of the same mathematics.
+
+### Prefill handoff protocol
+
+1. Run the native vLLM Prefill forward for all request groups. During the
+   forward, capture the native GDN state-slot indices from the GDN metadata
+   while the forward context is live, and apply the same request
+   permutation as the sampled logits rows.
+2. After Prefill completes, for each request and GDN layer:
+   - gather `S_ctx` from the native recurrent state slot and pack it;
+   - copy the three-frame convolution window from the native `conv_state`.
+3. Bind each GDN layer name to its OneLA owner. The native state slots are
+   then no longer read or written by Decode and may follow their normal
+   native lifecycle.
+
+Validation at this boundary checks the actual layer count, layer kinds,
+state shapes, dtypes and cache group layout. Unsupported layouts are
+rejected before any state is written.
+
+### Decode step ordering and ancestry
+
+1. Forward all beam rows through the model. Full-attention layers use the
+   existing shared-prefix and suffix-pool path. GDN layers use OneLA replay
+   and write their output; no per-beam recurrent state is materialized.
+2. Run candidate scoring, constraints and beam selection as today.
+3. Update the ancestry mapping from the selected parent indices. Append the
+   new step's GTR and raw QKV records for the active rows. Do not reorder or
+   copy any GDN record.
+4. For the next step, a beam reads its GTRs through ancestry and gathers its
+   last three raw QKV frames through the same ancestry mapping.
+
+The ancestry mapping can reuse `history_parent_ids` directly. If kernel
+lookup through the parent history is too indirect, precompute a compact
+ancestor-slot table for the retained raw frames only; this table is derived
+metadata and does not change record ownership.
+
+### Multi-prompt batch and graph execution
+
+- GR batches contain up to eight prompts. Each request owns an independent
+  `S_ctx`, GTR log and raw ring region; the worker flattens rows in
+  request-major order.
+- First milestone executes eagerly. Whole-step CUDA Graph capture follows
+  once numerical parity is established.
+- Graph replay requires fixed addresses for `S_ctx`, GTR, raw ring and
+  ancestry buffers, a device-side replay-depth value, and fixed-shape
+  ancestor tables. Replay depth must not be read on the host.
+- Graph capture is validated for each supported batch size, beam width and
+  replay mode. Dynamic beam widths require separate captured shapes.
+
+### Kernel structure
+
+The fused GDN Decode kernel follows the OneLA shared-context layout:
+
+1. Each thread block owns a `B_V`-row value-dimension tile and a group of
+   beam rows. It loads the corresponding `S_ctx` tile once and reuses it
+   across the beam group.
+2. It gathers the three ancestral raw QKV frames, performs the width-4
+   depthwise convolution and SiLU, and normalizes the current query and key.
+3. It initializes the two projection accumulators and replays the ancestral
+   GTR chain entirely on chip.
+4. It computes the current transition and output, writes the output, and
+   appends the new GTR and raw record.
+5. No intermediate `d_v * d_k` state matrix is materialized or written back.
+
+An ordered torch or Triton reference implementation is kept for numerical
+testing and for CPU/CI coverage before the fused kernel is enabled.
+
+### Startup validation and configuration
+
+The Qwen3.5-0.8B OneLA path is admitted only when all of these hold:
+
+- the text config is `qwen3_5_text` in text-only mode;
+- `layer_types` matches three GDN layers followed by one full-attention layer
+  for six blocks;
+- GDN key and value heads are 16 with K = V = 128 and convolution width 4;
+- full attention uses 8 query heads, 2 KV heads and head size 256;
+- CUDA, BF16, eager or explicitly supported graph mode, CUSTOM attention
+  backend, fixed beam width and no prefix caching, LoRA, KV transfer,
+  speculative decoding or User KV;
+- the Worker revalidates the loaded model, cache groups, state shapes and
+  dtypes before accepting a session.
+
+Configuration additions:
+
+- replay mode: `ordered` (default), `projection` or `compact`;
+- `max_new_tokens` bound or raw ring capacity;
+- explicit OneLA enable/disable switch.
+
+## Discussion points
+
+1. **Hybrid KV group ownership.** Should GDN state be managed through
+   native `MambaSpec` groups for the full session, or should GR own the
+   Decode state while only using native groups during Prefill? The RFC
+   recommends native Prefill followed by a one-time snapshot into GR-owned
+   Decode storage. Feedback is requested on scheduler lease/rollback
+   semantics and on whether keeping native groups alive longer would
+   simplify allocation.
+2. **`S_ctx` precision.** Is a BF16 high/low packing acceptable, or should
+   `S_ctx` stay FP32 in GR storage? The tradeoff is memory and bandwidth
+   versus exactness against the native FP32 state.
+3. **Convolution history limit.** Is a fixed raw ring with a bounded
+   `max_new_tokens` acceptable for the first phase, or should tiered
+   overflow allocation be included immediately? What output-length bound
+   should be exposed?
+4. **Replay mode rollout.** Should the first milestone ship ordered replay
+   only, or also projection and compact modes behind flags? What accuracy
+   threshold is required before enabling compact mode?
+5. **Ancestry representation.** Is reusing `history_parent_ids` directly
+   acceptable, or should the implementation always materialize compact
+   ancestor-slot tables for the last three frames to simplify graph replay?
+6. **Graph scope.** Should eager execution be the only supported mode for
+   the first milestone, with whole-step graph capture added after parity?
+   Which batch sizes and beam widths must be captured first?
+7. **GDN interception point.** Is intercepting the GDN Decode core through
+   a per-forward layer mapping stable across vLLM 0.36, or should the change
+   be an explicit GR model wrapper or a maintained runtime patch?
+8. **Multi-prompt batch layout.** Should each prompt own a separate storage
+   region, or should one flattened region cover the whole batch? Feedback on
+   the memory budget at beam widths 256 and 1024 is welcome.
+9. **Sliced head follow-up.** What accuracy and performance evidence should
+   gate enabling sliced, transposed or streaming LM-head paths for Qwen3.5
+   later?
+10. **Acceptance thresholds.** What error tolerance should gate correctness
+    against the FP32 FullState oracle (for example, the paper reports a
+    maximum absolute error of 4.88e-4 against FP32 FullState)?
+11. **FullState oracle.** Should the FullState path remain a user-visible
+    mode or only a test oracle?
+12. **Branch and upstreaming.** Should the implementation land on the main
+    repository `gdn` branch first, and what should be upstreamed as a
+    runtime patch versus kept in vLLM-GR?
+
 ## Risks and open questions
 
 | Risk or open question | Description |
