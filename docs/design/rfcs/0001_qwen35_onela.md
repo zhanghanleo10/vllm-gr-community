@@ -1,80 +1,58 @@
-# RFC: Qwen3.5-0.8B OneLA decoding in vLLM-GR
+# RFC：vLLM-GR 中 Qwen3.5-0.8B 的 OneLA 解码方案
 
-- Status: Draft, open for feedback
-- Date: 2026-12-24
-- Reference paper: *OneLA: Scaling Linear-Attention Decoding to Large Beams in Generative Recommendation* (arXiv:2609.12399v1)
+- 状态：草案，欢迎反馈
+- 日期：2026-12-24
+- 参考论文：*OneLA: Scaling Linear-Attention Decoding to Large Beams in Generative Recommendation*（arXiv:2609.12399v1）
 
-## Motivation
+## 动机
 
-Qwen3.5 is a hybrid model: most of its layers use Gated DeltaNet (GDN)
-linear attention, and every fourth layer uses full attention. Generative
-recommendation serves large beams, so a single prompt can hold hundreds of
-live beams at every Decode step. Materializing a full recurrent GDN state
-for every beam costs `O(W * d_v * d_k)` persistent state per request and
-requires copying, reconstructing or recomputing state whenever beam
-selection reorders or duplicates beams.
+Qwen3.5 是混合架构模型：大部分层使用 Gated DeltaNet（GDN）线性注意力，每四层有一个 full attention 层。生成式推荐需要大 Beam 解码，一个 prompt 在每一步 Decode 可能维持数百个活跃 Beam。如果为每个 Beam 物化完整的 GDN 递推状态，每个 request 需要 `O(W * d_v * d_k)` 的持久状态；同时 Beam 选择会对 Beam 重排或复制，导致状态必须被复制、重建或重算。
 
-vLLM-GR currently assumes a uniform full-attention decoder:
+当前 vLLM-GR 假设模型是均匀的 full-attention decoder：
 
-- startup validation rejects hybrid models;
-- persistent GR requires one uniform KV cache group whose layers all use
-  `BeamAttentionImpl`;
-- beam Decode manages only the shared prompt KV and per-beam suffix KV,
-  and reorders suffix KV after each selection.
+- 启动校验拒绝 hybrid 模型；
+- persistent GR 要求只有一个均匀 KV cache group，且所有层都使用 `BeamAttentionImpl`；
+- Beam Decode 只管理共享 prompt KV 和每 Beam 的 suffix KV，并在每次选择后重排 suffix KV。
 
-OneLA addresses the recurrent-state problem for GDN: all beams of a request
-share one post-prefill state `S_ctx`, and each beam's divergent history is
-kept as compact, append-only GDN Transition Records (GTRs) replayed onto the
-two projections a Decode step actually needs. This RFC defines how to bring
-that design to vLLM-GR for Qwen3.5-0.8B on CUDA.
+OneLA 针对 GDN 的递推状态问题：同一 request 的所有 Beam 共享一份 post-prefill 状态 `S_ctx`，每个 Beam 的分叉历史用紧凑、只追加的 GDN Transition Record（GTR）表示，Decode 每步只对当前真正需要的两个投影做 replay。本 RFC 定义如何在 vLLM-GR 中为 CUDA 上的 Qwen3.5-0.8B 实现该方案。
 
-## Scope
+## 范围
 
-In scope for the first implementation:
+第一期实现包含：
 
-- Qwen3.5-0.8B dense (`qwen3_5_text`), text-only path.
-- CUDA only.
-- vLLM 0.36.0rc1 as the target runtime (the repository currently pins
-  `0.36.0rc0`; rc1 only carries unrelated KV, warmup and CI fixes).
-- Native vLLM Prefill computation and KV/Mamba cache management.
-- OneLA Decode with shared prompt state, append-only GTRs and ancestry.
-- Branch-aware causal convolution history (Option B below).
+- Qwen3.5-0.8B dense（`qwen3_5_text`），纯文本路径。
+- 仅 CUDA。
+- 目标运行时为 vLLM 0.36.0rc1（仓库当前 pin 为 `0.36.0rc0`；rc1 只包含无关的 KV、warmup 和 CI 修复）。
+- Prefill 使用原生 vLLM 的计算与 KV / Mamba cache 管理。
+- Decode 使用 OneLA：共享 prompt state、只追加 GTR 和 ancestry。
+- 分支感知的因果卷积历史（下文的方案 B）。
 
-Out of scope for this phase:
+第一期不包含：
 
-- Qwen3.5 MoE, other model sizes, Ascend NPU.
-- MTP / speculative decoding, LoRA, quantization, KV transfer and the
-  multimodal wrapper.
-- Sliced, transposed or streaming LM-head optimizations. Decode uses the
-  model's native `compute_logits` path until accuracy is established.
+- Qwen3.5 MoE、其他模型尺寸、Ascend NPU。
+- MTP / speculative decoding、LoRA、量化、KV transfer 和多模态包装。
+- sliced / transposed / streaming LM head 优化。在精度确认前，Decode 使用模型原生 `compute_logits`。
 
-## Qwen3.5-0.8B geometry
+## Qwen3.5-0.8B 模型几何
 
-The geometry below is taken from the Qwen3.5-0.8B configuration and must
-still be validated against the loaded model and cache specs at startup.
+以下几何来自 Qwen3.5-0.8B 配置，启动时仍需根据实际加载的模型和 cache spec 重新校验。
 
-| Property | Value |
+| 项 | 值 |
 | --- | --- |
-| Layers | 24 |
-| Layer pattern | Three GDN layers then one full-attention layer; full attention at indices 3, 7, 11, 15, 19 and 23; 18 GDN layers |
-| Full attention | 8 query heads, 2 KV heads, head size 256 |
-| GDN | 16 key heads, 16 value heads, K = V = 128, convolution width 4 |
+| 层数 | 24 |
+| 层类型 | 每 4 层为 3 个 GDN 层 + 1 个 full attention 层；full attention 位于 3、7、11、15、19、23，GDN 为其余 18 层 |
+| Full attention | 8 个 query heads、2 个 KV heads、head size 256 |
+| GDN | 16 个 key heads、16 个 value heads、K = V = 128、卷积宽度 4 |
 | Hidden / intermediate size | 1024 / 3584 |
-| GDN recurrent state | FP32 `[16, 128, 128]` per layer and request slot |
-| GDN convolution state | `[6144, 3]` (6144 = 2 × 16 × 128 + 16 × 128); layout may be transposed |
-| Convolution input | Raw pre-convolution mixed QKV, depthwise causal convolution of width 4 followed by SiLU |
+| GDN 递推状态 | FP32 `[16, 128, 128]`，每层每个 request slot |
+| GDN 卷积状态 | `[6144, 3]`（6144 = 2 × 16 × 128 + 16 × 128）；布局可能转置 |
+| 卷积输入 | 卷积前的 raw mixed QKV，宽度 4 的 depthwise causal conv，后接 SiLU |
 
-In vLLM 0.36, the text model is `Qwen3_5ForCausalLM` in
-`vllm/models/qwen3_5/nvidia/model.py`, which declares `HasInnerState`,
-`IsHybrid` and `SupportsReplaySSM`. The GDN layer lives in
-`vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py` and uses
-`GDNAttentionBackend` plus a `MambaSpec` KV cache group. Upstream ReplaySSM
-(`vllm/config/cache.py`) tracks state per request and does not share replay
-history across beams.
+在 vLLM 0.36 中，文本模型为 `vllm/models/qwen3_5/nvidia/model.py` 里的 `Qwen3_5ForCausalLM`，声明了 `HasInnerState`、`IsHybrid` 和 `SupportsReplaySSM`。GDN 层位于 `vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`，使用 `GDNAttentionBackend` 和 `MambaSpec` KV cache group。上游 ReplaySSM（`vllm/config/cache.py`）按 request 跟踪状态，不会在 Beam 之间共享 replay 历史。
 
-## Proposed design
+## 方案设计
 
-### Architecture overview
+### 架构总览
 
 ```mermaid
 flowchart LR
@@ -102,309 +80,40 @@ flowchart LR
     class OUT,LOGITS output;
 ```
 
-| Color | Meaning |
+| 颜色 | 含义 |
 | --- | --- |
-| Green | Shared input: prompt tokens, shared prompt KV pages. |
-| Orange | Computation: Prefill, attention layers, GDN replay, beam selection. |
-| Pink | Persistent state: snapshots, GR session storage, ancestry metadata. |
-| Cyan | Outputs: GDN output, logits and candidate scores. |
+| 绿色 | 共享输入：prompt tokens、共享 prompt KV pages。 |
+| 橙色 | 计算：Prefill、attention 层、GDN replay、Beam 选择。 |
+| 粉色 | 持久状态：快照、GR session storage、ancestry 元数据。 |
+| 青色 | 输出：GDN 输出、logits 与候选分数。 |
 
-### OneLA summary
+### OneLA 概述
 
-OneLA represents the recurrent state of every beam with three components:
+OneLA 用三个部分表示每个 Beam 的递推状态：
 
-1. **Shared context state.** One `S_ctx` per request and GDN layer, captured
-   after Prefill. It includes the prompt tail.
-2. **GTR and projection replay.** A GDN step is written as
-   `S_t = alpha_t * S_{t-1} + delta_t * k_t^T`. OneLA stores
-   `(alpha_t, delta_t, k_t)` instead of the full `d_v * d_k` matrix. During
-   Decode it replays the ancestral GTR chain directly onto the two
-   projections `S q_t` and `S k_t` needed by the current step, without
-   materializing intermediate state matrices or writing a full state back.
-   Each record costs `O(d_v + d_k)` instead of `O(d_v * d_k)`.
-3. **Ancestry index.** Beam selection, reordering and fan-out only change
-   which records a beam references. Records stay append-only in their
-   physical slots and are never moved or copied.
+1. **共享上下文状态。** 每个 request、每个 GDN 层在 Prefill 后保存一份 `S_ctx`，包含 prompt 尾部。
+2. **GTR 与投影 replay。** GDN 单步可写为 `S_t = alpha_t * S_{t-1} + delta_t * k_t^T`。OneLA 保存 `(alpha_t, delta_t, k_t)`，而不是完整 `d_v * d_k` 矩阵。Decode 时直接沿祖先 GTR 链对当前步真正需要的两个投影 `S q_t` 和 `S k_t` 做 replay，不物化中间状态矩阵，也不回写完整状态。每条记录开销为 `O(d_v + d_k)`，而不是 `O(d_v * d_k)`。
+3. **Ancestry 索引。** Beam 选择、重排和 fan-out 只改变 Beam 引用的记录，记录始终以只追加方式留在原物理槽位，不搬移、不复制。
 
-This maps naturally onto vLLM-GR:
+与 vLLM-GR 的对应关系：
 
-- `BeamSearchState` already stores `parent_ids` and `history_parent_ids`,
-  where a record of length `n` refers to `history[n - 2, parent]`. This is
-  the beam ancestry OneLA needs.
-- GR Decode already uses shared prompt KV plus a per-beam suffix. With
-  OneLA, GDN layers no longer participate in suffix-KV reordering; only
-  their ancestry mapping changes.
-- GR batches contain at most eight prompts, and SID outputs are short
-  (three to seven steps in the reference workload), which bounds replay
-  depth.
+- `BeamSearchState` 已经保存 `parent_ids` 和 `history_parent_ids`，长度为 n 的记录引用 `history[n - 2, parent]`，这正是 OneLA 需要的 Beam 祖先关系。
+- GR Decode 已有共享 prompt KV 加每 Beam suffix 的结构。引入 OneLA 后，GDN 层不再参与 suffix KV 重排，只更新 ancestry 映射。
+- GR batch 最多 8 个 prompt，SID 输出较短（参考负载为 3~7 步），符合 OneLA 对 replay 深度的假设。
 
-### Prefill and handoff
+### Prefill 与交接
 
-Prefill stays native:
+Prefill 保持原生：
 
-- GDN layers use the native vLLM GDN Prefill kernels and `MambaSpec` state
-  group; no new Prefill kernel is introduced.
-- Full-attention layers keep the existing GR prompt KV path.
-- At the Prefill-to-Decode boundary, for each request and each GDN layer,
-  GR snapshots once:
-    - the recurrent state `S_ctx` from the native Mamba state slot
-      (FP32 `[16, 128, 128]`), packed for OneLA storage;
-    - the native convolution window (three raw pre-convolution QKV frames).
+- GDN 层继续使用原生 vLLM GDN Prefill kernel 和 `MambaSpec` 状态组，不引入新的 Prefill kernel。
+- Full attention 层保留现有 GR prompt KV 路径。
+- 在 Prefill → Decode 交界处，对每个 request、每个 GDN 层只做一次快照：
+  - 从原生 Mamba state slot 读取递推状态 `S_ctx`（FP32 `[16, 128, 128]`），按 OneLA 格式打包；
+  - 复制原生卷积窗口（3 帧 raw pre-conv QKV）。
 
-After this handoff, Decode never reads or writes the native Mamba state
-slot. This avoids two problems: native packed GDN Decode updates state in
-place, so sibling beams sharing one state index would corrupt each other;
-and the native state slot lifetime is tied to the native request rather than
-the GR session.
+交接后，Decode 不再读写原生 Mamba state slot。原因有两点：原生 packed GDN Decode 会原地更新状态，多个 sibling Beam 共享同一个 state index 会互相污染；原生 state slot 的生命周期绑定原生 request，而 GR session 需要独立的 Decode 生命周期。
 
-### Decode data flow
-
-For each request and GDN layer, GR keeps:
-
-| Data | Contents | Lifetime |
-| --- | --- | --- |
-| `S_ctx` | Post-Prefill recurrent state in OneLA packing | Whole session |
-| Prompt convolution tail | Three raw pre-convolution frames after Prefill | Whole session |
-| GTR log | One `(alpha, delta, k)` record per beam per step; about 4128 BF16 values per layer and beam in the reference implementation | All steps, append-only |
-| Raw QKV log | One raw pre-convolution vector per beam per step (6144 BF16 values, 12 KiB) | Ring of the last three or four steps |
-| Ancestry | Existing GR parent history or a compact ancestor-slot table | Updated on every beam selection |
-
-Each Decode step:
-
-1. Full-attention layers keep the existing shared-prefix, suffix-pool and
-   cascade attention path.
-2. GDN layers:
-   - read `S_ctx` and the beam's ancestral GTRs;
-   - replay projections for the current query and key to obtain
-     `S_{t-1} q_t` and `S_{t-1} k_t`;
-   - gather up to three ancestral raw QKV frames (falling back to the
-     prompt convolution tail) and apply the width-4 depthwise convolution
-     and SiLU;
-   - compute the current step's `alpha_t`, `delta_t` and output `o_t`, then
-     append the current GTR and raw QKV record;
-   - never materialize a per-beam recurrent state matrix.
-3. Beam selection updates only the ancestry mapping. GTR and raw QKV
-   records are not moved or copied.
-
-### Convolution state: append-only raw history
-
-```mermaid
-flowchart LR
-    P["Prompt conv tail<br/>3 raw pre-conv frames"] --> W["Convolution window<br/>raw_{t-3} .. raw_t"]
-    H["Last 3 ancestral raw records"] --> W
-    C["Current raw QKV"] --> W
-    W --> K["Width-4 depthwise conv + SiLU"]
-    K --> QKV["q, k, v"]
-    classDef shared fill:#d9f2d9,stroke:#2e7d32;
-    classDef state fill:#f8bbd0,stroke:#c2185b;
-    classDef work fill:#ffe0b2,stroke:#ef6c00;
-    classDef output fill:#b2ebf2,stroke:#00838f;
-    class P shared;
-    class H,C,W state;
-    class K work;
-    class QKV output;
-```
-
-| Color | Meaning |
-| --- | --- |
-| Green | Prompt-derived convolution tail. |
-| Pink | Raw pre-convolution history and current window. |
-| Orange | Depthwise convolution and SiLU. |
-| Cyan | Post-convolution QKV inputs to the GDN step. |
-
-The causal convolution depends on the last three **pre-convolution** mixed
-QKV vectors. Post-convolution QKV cannot reconstruct that window, so the
-design stores one raw vector per step per beam instead of keeping a
-per-beam convolution state.
-
-| Dimension | Per-beam convolution state + reorder | Append-only raw history + ancestry (chosen) |
-| --- | --- | --- |
-| Persistent state per layer and beam | 3 * 6144 BF16 = 36 KiB | One 12 KiB raw record per step, last three or four steps kept |
-| Capacity at W = 256, 18 layers | About 162 MiB per request | About 162 MiB per request |
-| Writes per step at W = 256 | About 162 MiB plus reorder reads | About 54 MiB, no reorder |
-| Beam fan-out | Copy or scatter state | Append current row; children read through ancestry |
-| Consistency with OneLA | Reintroduces per-beam state movement | Fully append-only, shares ancestry with GTRs |
-| Kernel logic | Read three state frames directly | Gather three ancestral frames, then convolve; replay depth is fixed at three |
-
-Notes:
-
-- Raw records match the native convolution input dtype (BF16). The
-  convolution, SiLU and GDN rounding order must be revalidated against the
-  vLLM 0.36 GDN kernels; they differ from the v0.34 packed Decode path used
-  by the reference implementation.
-- Prompts shorter than three tokens must be checked against the native
-  Prefill padding behavior so the replay boundary matches.
-
-### Storage and lifecycle
-
-- OneLA storage is owned by the GR session, not the native Mamba cache.
-- A batch can contain multiple prompts. Each request gets its own `S_ctx`,
-  GTR log and raw ring region.
-- First implementation may bound `max_new_tokens` and use a fixed step ring
-  for raw records. A tiered overflow allocation can follow once long
-  outputs are required.
-- GTR records are retained for every step because projection replay walks
-  the full ancestry. Raw records are retained for the last three steps
-  only.
-
-## Code changes
-
-### Existing blockers
-
-| Location | Current behavior | Required change |
-| --- | --- | --- |
-| `vllm_gr/config/execution.py` | Rejects `is_hybrid` models | Add an exact Qwen3.5-0.8B geometry check and OneLA admission rules; other hybrid models stay rejected |
-| `vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py` | Rejects `is_hybrid`; requires one KV group and `BeamAttentionImpl` on every layer | Allow full-attention plus Mamba KV groups; validate full-attention and GDN layers separately; revalidate loaded model and cache layout on the Worker |
-| `vllm_gr/v1/core/sched/beam_async_scheduler.py`, `vllm_gr/v1/beam/dispatch.py` | Assume one KV group | Select the dense full-attention group explicitly; handle Mamba group allocation, leases, rollback and release; keep `kv_blocks[request][block]` shape for the dense group |
-| `vllm_gr/v1/worker/runner.py` (`initialize_gr_attention`) | Requires every layer with `attn_backend` to use `BeamAttentionBackend` | Allow `GDNAttentionBackend` layers and bind GR GDN Decode targets to them |
-| `vllm_gr/models/__init__.py`, `vllm_gr/models/qwen3.py` | Recognize only `qwen3` and `qwen3_moe`; projection capabilities only for Qwen3 | Add `qwen3_5_text` feature entry; keep sliced, transposed and streaming head paths disabled for this model |
-| `vllm_gr/platforms/interface.py` (`get_attn_backend_cls`) | CUSTOM returns the Beam backend for attention layers | Confirm the override applies only to full-attention layers; GDN layers keep their native backend |
-| `vllm_gr/v1/beam/session.py`, `vllm_gr/v1/worker/cuda/beam_state.py` | Suffix KV and beam state reordering | Reuse ancestry; exclude GDN from KV reordering and update record ancestry instead |
-| Attention backends and graph capture | Full-attention only | Add GDN OneLA metadata, execution and fixed-address graph buffers |
-
-### New or extended modules
-
-| Module | Responsibility |
-| --- | --- |
-| `vllm_gr/models/qwen3_5.py` | Model identification, geometry validation, feature entry and native logits verification |
-| `vllm_gr/config/execution.py` | Exact capability check: model type, layer types, head geometry, eager/BF16, fixed beam width |
-| GDN Decode adapter | Intercept Qwen GDN Decode core and route it to OneLA while keeping native Prefill |
-| OneLA storage | `S_ctx` snapshot and packing, GTR and raw log management, ancestry routing, ring and overflow policy |
-| OneLA replay ops (`vllm_gr/ops/cuda/`) | Ordered, projection and compact replay; fused shared-context kernel; convolution history replay |
-| GDN metadata | Per-row request slot, `S_ctx` address, replay depth, ancestor table and record write position; separate from attention metadata |
-| Graph support | Fixed-address GTR, raw and ancestry buffers; device-side replay depth; eager and whole-step graph replay |
-
-### Configuration and documentation
-
-- Add configuration for the replay mode (ordered, projection or compact),
-  `max_new_tokens` or raw ring capacity, and the OneLA admission switch,
-  following the existing configuration schema.
-- If any runtime patches target vLLM GDN or hybrid runner code, update
-  `docs/design/runtime_patch_inventory.md` and
-  `docs/design/patch_inventory.yaml`.
-- Update configuration reference, supported-model matrix and limitations.
-
-## Reference implementation
-
-An internal vLLM 0.34 based implementation of Qwen3.5-0.8B OneLA already
-exists in a fork of this project. It should be used as a porting baseline
-rather than rewritten from scratch. Its design matches this RFC:
-
-- native GDN Prefill produces the initial state;
-- one prompt state snapshot plus convolution window per request and layer;
-- ancestral replay during Decode;
-- append-only raw pre-convolution history for the convolution window;
-- ordered replay by default, with optional projection and compact modes;
-- eager execution and CUDA Graph support.
-
-Porting to vLLM 0.36.0rc1 requires revalidation or adaptation of:
-
-1. Qwen3.5 model and GDN layer APIs (layer names, `forward_cuda`, fused
-   projections and norms, custom-op invocation, `no_compile_layers` mapping).
-2. GDN metadata, Mamba state layout, state dtypes and block-table semantics.
-3. GDN packed Decode and ReplaySSM arithmetic and rounding order.
-4. ModelRunner V2, hybrid KV cache manager and stage adapter changes.
-5. v0.34-specific workarounds that should be removed rather than copied.
-
-## Validation and testing
-
-- **CPU / L1:** reference tests for GTR replay mathematics, including GQA,
-  fan-out, beam reordering, output length 1, beam width 1 and 256, invalid
-  or empty ancestry, and short-prompt convolution boundaries.
-- **GPU / L2-L3:** kernel versus torch reference parity; native vLLM versus
-  GR at beam width 1 token by token; GR FullState versus OneLA at wide
-  beams; shape sweeps over heads, beam widths and batch sizes.
-- **Graph / L4:** Prefill graph, whole-step Decode graph capture and
-  replay, multi-prompt batches, dynamic beam widths and long prompts with
-  short SID outputs.
-- **Accuracy:** FP32 reference error, BF16 rounding consistency and
-  convolution/SiLU rounding order.
-- **Performance / L5:** Decode-forward speedup, persistent state capacity,
-  write volume and DRAM traffic, reported using the project benchmark
-  policy.
-- Keep a FullState path as the regression oracle in addition to OneLA.
-
-## Detailed design
-
-### State layouts and sizing
-
-All OneLA storage is owned by the GR session and laid out per request so a
-batch of up to eight prompts can execute independently.
-
-| Buffer | Layout per request | Dtype | Size per layer and beam |
-| --- | --- | --- | --- |
-| `S_ctx` | `[layers, 16, 128, 128]`, packed as high and low BF16 planes | BF16 pair | 64 KiB per beam-equivalent request slot |
-| Prompt convolution tail | `[layers, 6144, 3]` copied from native `conv_state` | BF16 | Once per request |
-| GTR log | `[layers, steps, rows, 16, (1 + 128 + 128)]`; about 4128 BF16 values per layer and beam | BF16 | About 8 KiB per step |
-| Raw QKV ring | `[layers, ring, rows, 6144]` | BF16 | 12 KiB per step; three or four steps retained |
-| Ancestry | Existing parent history or compact slot table for the retained steps | int32 | Small metadata |
-
-Sizing notes:
-
-- `S_ctx` is a single FP32 state per request and GDN layer. Packing it into
-  two BF16 planes keeps the prompt snapshot compact without discarding the
-  low bits needed by long prompts.
-- GTR records are append-only and retained for every Decode step because
-  projection replay walks the full ancestry chain.
-- Raw QKV records are only read for the last three ancestral frames, so the
-  first implementation can keep a fixed ring. A tiered overflow allocation
-  can be added when long outputs are required.
-- Row masks distinguish active beams; inactive rows are neither written nor
-  replayed.
-
-### Replay mathematics
-
-For one request, GDN layer and value head, the current step with query
-`q_t`, key `k_t` and value `v_t` proceeds as follows.
-
-```mermaid
-flowchart LR
-    S["S_ctx"] --> UQ["u_q = S_ctx q_t"]
-    S --> UK["u_k = S_ctx k_t"]
-    R["Ancestral GTRs<br/>r_0 ... r_{t-1}"] --> RQ["Replay onto u_q<br/>alpha_j u_q + delta_j (k_j^T q_t)"]
-    R --> RK["Replay onto u_k<br/>alpha_j u_k + delta_j (k_j^T k_t)"]
-    UQ --> RQ
-    UK --> RK
-    RQ --> O["delta_t and o_t"]
-    RK --> O
-    O --> APP["Append r_t = (alpha_t, delta_t, k_t)"]
-    classDef shared fill:#d9f2d9,stroke:#2e7d32;
-    classDef work fill:#ffe0b2,stroke:#ef6c00;
-    classDef state fill:#f8bbd0,stroke:#c2185b;
-    classDef output fill:#b2ebf2,stroke:#00838f;
-    class S shared;
-    class RQ,RK work;
-    class R,APP state;
-    class UQ,UK,O output;
-```
-
-| Color | Meaning |
-| --- | --- |
-| Green | Shared prompt-derived state. |
-| Orange | Projection replay work. |
-| Pink | Append-only transition records. |
-| Cyan | Projection accumulators and current output. |
-
-1. Normalize `q_t` and `k_t` with the model's L2 norm and epsilon, scale `q_t`
-   by `1 / sqrt(d_k)`, and apply the width-4 causal convolution to the raw
-   QKV frames `raw_{t-3..t}` followed by SiLU.
-2. Initialize the two projection accumulators from the shared state:
-   `u_q = S_ctx q_t`, `u_k = S_ctx k_t`.
-3. Walk the ancestral GTRs from oldest to newest. For each record
-   `r_j = (alpha_j, delta_j, k_j)`:
-   `u_q = alpha_j * u_q + delta_j * (k_j^T q_t)` and
-   `u_k = alpha_j * u_k + delta_j * (k_j^T k_t)`.
-4. Compute the current transition and output:
-   `delta_t = beta_t * (v_t - alpha_t * u_k)` and
-   `o_t = alpha_t * u_q + delta_t * (k_t^T q_t)`.
-5. Append `r_t = (alpha_t, delta_t, k_t)` to the GTR log and the current
-   raw QKV vector to the raw ring.
-
-The kernel must match the native GDN gate arithmetic and rounding order.
-Ordered replay follows the native operation order first; projection and
-compact replay are performance variants of the same mathematics.
-
-### Prefill handoff protocol
+### Prefill 交接与 Decode 时序
 
 ```mermaid
 sequenceDiagram
@@ -432,22 +141,202 @@ sequenceDiagram
     end
 ```
 
-1. Run the native vLLM Prefill forward for all request groups. During the
-   forward, capture the native GDN state-slot indices from the GDN metadata
-   while the forward context is live, and apply the same request
-   permutation as the sampled logits rows.
-2. After Prefill completes, for each request and GDN layer:
-   - gather `S_ctx` from the native recurrent state slot and pack it;
-   - copy the three-frame convolution window from the native `conv_state`.
-3. Bind each GDN layer name to its OneLA owner. The native state slots are
-   then no longer read or written by Decode and may follow their normal
-   native lifecycle.
+### Decode 数据流
 
-Validation at this boundary checks the actual layer count, layer kinds,
-state shapes, dtypes and cache group layout. Unsupported layouts are
-rejected before any state is written.
+每个 request、每个 GDN 层维护：
 
-### Decode step ordering and ancestry
+| 数据 | 内容 | 生命周期 |
+| --- | --- | --- |
+| `S_ctx` | Prefill 后的递推状态，按 OneLA 格式打包 | 整个 session |
+| Prompt 卷积尾部 | Prefill 后的 3 帧 raw pre-conv 向量 | 整个 session |
+| GTR log | 每步每 Beam 一条 `(alpha, delta, k)`；参考实现每层每 Beam 约 4128 个 BF16 值 | 全部 step，只追加 |
+| Raw QKV log | 每步每 Beam 一条 raw pre-conv 向量（6144 个 BF16 值，12 KiB） | 最近 3~4 步 ring |
+| Ancestry | 现有 GR parent history 或紧凑祖先槽位表 | 每次 Beam 选择后更新 |
+
+每个 Decode 步：
+
+1. Full attention 层沿用现有共享 prefix、suffix pool 和 cascade attention 路径。
+2. GDN 层：
+   - 读取 `S_ctx` 和该 Beam 祖先链上的 GTR；
+   - 对当前 query/key 做投影 replay，得到 `S_{t-1} q_t` 和 `S_{t-1} k_t`；
+   - 按 ancestry 回放最近最多 3 帧 raw QKV（不足时接 prompt conv tail），做 width-4 depthwise conv 和 SiLU；
+   - 计算当前步的 `alpha_t`、`delta_t` 和输出 `o_t`，并追加当前 GTR 与 raw QKV 记录；
+   - 不物化任何 per-beam 递推状态矩阵。
+3. Beam 选择只更新 ancestry 映射，不搬移、不复制 GTR 和 raw QKV 记录。
+
+### Conv State 处理
+
+因果卷积依赖最近 3 个 **卷积前** mixed QKV 向量。卷积后的 QKV 无法反推该窗口，因此设计选择保存每步每 Beam 的 raw 向量，而不是维护每 Beam 卷积状态。
+
+```mermaid
+flowchart LR
+    P["Prompt conv tail<br/>3 raw pre-conv frames"] --> W["Convolution window<br/>raw_{t-3} .. raw_t"]
+    H["Last 3 ancestral raw records"] --> W
+    C["Current raw QKV"] --> W
+    W --> K["Width-4 depthwise conv + SiLU"]
+    K --> QKV["q, k, v"]
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef work fill:#ffe0b2,stroke:#ef6c00;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class P shared;
+    class H,C,W state;
+    class K work;
+    class QKV output;
+```
+
+| 颜色 | 含义 |
+| --- | --- |
+| 绿色 | 来自 prompt 的卷积尾部。 |
+| 粉色 | raw 卷积前历史和当前卷积窗口。 |
+| 橙色 | depthwise 卷积与 SiLU。 |
+| 青色 | 送入 GDN 当前步的卷积后 QKV。 |
+
+| 维度 | 每 Beam 保存卷积状态 + 重排 | 只追加 raw history + ancestry（采用） |
+| --- | --- | --- |
+| 每层每 Beam 持久状态 | 3 × 6144 BF16 = 36 KiB | 每步一条 12 KiB raw 记录，保留最近 3~4 步 |
+| W = 256、18 层容量 | 约 162 MiB / request | 约 162 MiB / request |
+| W = 256 每步写入 | 约 162 MiB 加 reorder 读 | 约 54 MiB，无 reorder |
+| Beam fan-out | 复制或散射状态 | 只追加当前行，子 Beam 通过 ancestry 读取 |
+| 与 OneLA 一致性 | 重新引入 per-beam 状态搬移 | 完全只追加，与 GTR 共享 ancestry |
+| Kernel 逻辑 | 直接读 3 帧状态 | gather 3 帧祖先记录再卷积；回放深度固定为 3 |
+
+具体处理流程：
+
+1. **Prefill 交接。** 原生 vLLM Prefill 的 `conv_state` 本身是最近 3 帧 raw pre-conv QKV，形状约 `[6144, 3]`。Prefill 结束后，每个 request、每个 GDN 层复制一份到 GR session storage，作为 prompt conv tail，只复制一次。
+2. **Decode 每步。** GDN 层计算 `in_proj_qkvz` 后、进入卷积前拿到当前 token 的 raw mixed QKV（6144 通道）。当前步的卷积窗口 = prompt conv tail（深度不足 3 时）+ 沿 ancestry 找到的最近最多 3 条 raw 记录。对窗口做 width-4 depthwise causal conv（含 bias），再 SiLU，得到当前步 q/k/v 输入。当前 raw QKV 向量追加到 `[layer, step, row, 6144]` 记录，BF16，12 KiB / 层 / Beam / step。
+3. **不做 per-beam 状态更新和搬移。** Beam 选择只更新 ancestry；raw 记录保留最近 3 步（实现上可用 3~4 槽 ring，便于当前步写入和最近 3 步读取），GTR 保留全部 step。
+4. **多 prompt batch。** 按 request 划分独立的 `S_ctx`、GTR log 和 raw ring 区域；inactive 行不写、不 replay。
+5. **数值与边界。** raw 记录按原生卷积输入 BF16 保存；卷积、SiLU 和 GDN 的舍入顺序需针对 vLLM 0.36 重新对齐（参考实现针对 0.34）。需要覆盖 prompt 长度小于 3、Decode 第 0/1/2 步窗口不足、inactive Beam mask 等情况。图执行时 raw ring 地址固定，祖先表通过设备张量传入，不在 host 侧读取 replay 深度。
+
+### Full Attention 处理
+
+Qwen3.5-0.8B 只有 6 层 full attention（索引 3、7、11、15、19、23），这部分完全复用 GR 现有 Beam Attention 路径，不需要新的 attention 算法：
+
+- 共享 prompt 的 paged KV + 每 Beam 的 suffix KV pool + cascade attention；
+- Beam 选择后继续对 full attention 的 suffix KV 做 `select_unshared_kv` 重排；
+- 几何为 8 Q heads、2 KV heads、head_dim 256、无 sliding window、BF16，现有 `BeamAttentionImpl` 支持；
+- 平台 attention 选择上，`CUSTOM` 只覆盖这 6 个 full attention 层，GDN 层保留原生 `GDNAttentionBackend`，并在 `initialize_gr_attention` / Worker 校验里按层类型分开处理。
+
+### Full Attention 的调度适配
+
+Qwen3.5 在 vLLM 中会创建两个 KV cache group：
+
+- 1 个 `FullAttentionSpec` group：6 个 full attention 层；
+- 1 个 `MambaSpec` group：18 个 GDN 层。
+
+当前 GR 调度器假设只有一个 KV group，主要阻塞点：
+
+- `vllm_gr/v1/core/sched/beam_async_scheduler.py`：`manager.num_kv_cache_groups != 1` 直接报错；准入和容量计算按单 group 处理；
+- `vllm_gr/v1/beam/dispatch.py`：`kv_blocks` 一行对应一个 request 的单 group block table；
+- `vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py`：要求单 KV group，且所有层都是 `BeamAttentionImpl`。
+
+需要做的调度适配：
+
+1. **放开 hybrid 准入。** 只对精确匹配的 Qwen3.5-0.8B OneLA 路径允许 `num_kv_cache_groups > 1`，其他 hybrid 模型继续拒绝；同时要求 fresh Prefill、关闭 prefix caching、无 User KV。
+2. **明确 dense / full-attention group。** 用 `dense_group_index` 从 KV groups 中选出唯一的 `FullAttentionSpec` group：
+   - 现有 `kv_blocks[request][block]` 调度/传输契约继续只承载 full attention group 的 block table；
+   - GR Beam Decode 的 prefix/suffix block 计算只作用于该 group；
+   - 原生 Prefill 仍接收所有 group 的 metadata。
+3. **Mamba group 的分配与生命周期。**
+   - 首次 Prefill 使用 vLLM 原生 hybrid coordinator 计算所有 group 的 block 分配（参考实现调用 `manager.coordinator.get_num_blocks_to_allocate`），处理 retained pages、watermark 和 rollback。
+   - Prefill forward 期间从 GDN metadata 捕获 `non_spec_state_indices_tensor` 等 state slot 映射；在 OneLA 快照完成前，调度器保留所有 group 的 lease。
+   - 快照完成后，Decode 不再依赖原生 mamba state slot；GDN 不参与 Decode 阶段的 KV block 调度和 reorder；原生 mamba 状态按正常生命周期释放。
+4. **Decode 调度基本不变。**
+   - Full attention 层继续走现有 prefix + suffix pool 调度和 `step_complete` 重排；
+   - GDN 层只做 OneLA replay 和记录追加，不申请 Decode KV block，不参与 KV reorder；
+   - Beam selection、候选评分、约束和动态宽度等调度逻辑本身不需要重写，主要是跳过 GDN 层并正确选择 dense group。
+5. **Worker 侧校验。**
+   - 允许 full-attention + mamba 多 group；
+   - 只对 full attention 层检查 `BeamAttentionImpl`、sliding window、KV dtype 等；
+   - 对 GDN 层检查 `GDNAttentionBackend`、state shape/dtype、conv 宽度等；
+   - 确认 full attention group 的 block size、层数和 OneLA 存储参数匹配。
+
+总结：Full attention 的计算和 attention 调度复用现有 GR 路径；调度层需要改的是 hybrid 多 KV group 的准入、分配、lease/释放和 dense group 选择，以及把 GDN 从 Decode KV reorder 中摘出去。
+
+### 存储与生命周期
+
+- OneLA 存储由 GR session 持有，不使用原生 Mamba cache。
+- 一个 batch 可包含多个 prompt，每个 request 拥有独立的 `S_ctx`、GTR log 和 raw ring 区域。
+- 首期可限制 `max_new_tokens`，raw 记录使用固定 step ring；需要长输出时再增加分层 overflow 分配。
+- GTR 记录保留全部 step，因为投影 replay 需要遍历完整祖先链；raw 记录只保留最近 3 步。
+
+## 详细设计
+
+### 状态布局与容量
+
+所有 OneLA 存储由 GR session 持有，按 request 划分，支持最多 8 个 prompt 的 batch 独立执行。
+
+| 缓冲区 | 每 request 布局 | Dtype | 每层每 Beam 大小 |
+| --- | --- | --- | --- |
+| `S_ctx` | `[layers, 16, 128, 128]`，打包为高、低两个 BF16 平面 | BF16 pair | 每个 request 槽 64 KiB |
+| Prompt 卷积尾部 | `[layers, 6144, 3]`，从原生 `conv_state` 复制 | BF16 | 每 request 一次 |
+| GTR log | `[layers, steps, rows, 16, (1 + 128 + 128)]`；每层每 Beam 约 4128 个 BF16 值 | BF16 | 每步约 8 KiB |
+| Raw QKV ring | `[layers, ring, rows, 6144]` | BF16 | 每步 12 KiB，保留 3~4 步 |
+| Ancestry | 现有 parent history 或保留步的紧凑槽位表 | int32 | 小型元数据 |
+
+容量说明：
+
+- `S_ctx` 每个 request、每个 GDN 层只有一份 FP32 状态。打包成两个 BF16 平面可以保持 prompt 快照紧凑，同时保留长 prompt 需要的低位信息。
+- GTR 记录只追加，并保留全部 Decode step，因为投影 replay 需要遍历完整祖先链。
+- Raw QKV 记录只读取最近 3 帧祖先数据，因此首期可使用固定 ring；长输出需求出现后再增加分层 overflow。
+- 行掩码区分活跃 Beam；inactive 行不写也不 replay。
+
+### Replay 数学
+
+对单个 request、GDN 层和 value head，当前步的 query 为 `q_t`、key 为 `k_t`、value 为 `v_t`，计算过程如下：
+
+1. 按模型的 L2 norm 和 epsilon 归一化 `q_t` 和 `k_t`，将 `q_t` 乘以 `1 / sqrt(d_k)`；对 raw QKV 帧 `raw_{t-3..t}` 做 width-4 因果卷积后接 SiLU。
+2. 用共享状态初始化两个投影累加器：`u_q = S_ctx q_t`，`u_k = S_ctx k_t`。
+3. 按从旧到新的顺序遍历祖先 GTR。对每条记录 `r_j = (alpha_j, delta_j, k_j)`：
+   `u_q = alpha_j * u_q + delta_j * (k_j^T q_t)`，
+   `u_k = alpha_j * u_k + delta_j * (k_j^T k_t)`。
+4. 计算当前转移和输出：
+   `delta_t = beta_t * (v_t - alpha_t * u_k)`，
+   `o_t = alpha_t * u_q + delta_t * (k_t^T q_t)`。
+5. 将 `r_t = (alpha_t, delta_t, k_t)` 追加到 GTR log，将当前 raw QKV 向量追加到 raw ring。
+
+```mermaid
+flowchart LR
+    S["S_ctx"] --> UQ["u_q = S_ctx q_t"]
+    S --> UK["u_k = S_ctx k_t"]
+    R["Ancestral GTRs<br/>r_0 ... r_{t-1}"] --> RQ["Replay onto u_q<br/>alpha_j u_q + delta_j (k_j^T q_t)"]
+    R --> RK["Replay onto u_k<br/>alpha_j u_k + delta_j (k_j^T k_t)"]
+    UQ --> RQ
+    UK --> RK
+    RQ --> O["delta_t and o_t"]
+    RK --> O
+    O --> APP["Append r_t = (alpha_t, delta_t, k_t)"]
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef work fill:#ffe0b2,stroke:#ef6c00;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class S shared;
+    class RQ,RK work;
+    class R,APP state;
+    class UQ,UK,O output;
+```
+
+| 颜色 | 含义 |
+| --- | --- |
+| 绿色 | 共享的 prompt 派生状态。 |
+| 橙色 | 投影 replay 计算。 |
+| 粉色 | 只追加的 transition 记录。 |
+| 青色 | 投影累加器和当前输出。 |
+
+Kernel 必须匹配原生 GDN 门控算术和舍入顺序。Ordered replay 先按原生运算顺序实现；projection 和 compact replay 是同一数学的性能变体。
+
+### Prefill 交接协议
+
+1. 对全部 request group 运行原生 vLLM Prefill forward。forward 期间在 GDN metadata 仍有效时捕获原生 GDN state slot 索引，并应用与采样 logits 行相同的 request 排列。
+2. Prefill 完成后，对每个 request、每个 GDN 层：
+   - 从原生递推状态 slot 读取 `S_ctx` 并打包；
+   - 从原生 `conv_state` 复制 3 帧卷积窗口。
+3. 将每个 GDN 层名绑定到对应的 OneLA owner。此后 Decode 不再读写原生 state slot，原生 slot 可按其正常生命周期处理。
+
+交接处校验实际层数、层类型、state shape、dtype 和 cache group 布局；不支持的布局在写入任何状态前拒绝。
+
+### Decode 步骤顺序与 Ancestry
 
 ```mermaid
 flowchart LR
@@ -475,189 +364,180 @@ flowchart LR
     class B output;
 ```
 
-| Color | Meaning |
+| 颜色 | 含义 |
 | --- | --- |
-| Green | Shared prompt-derived state. |
-| Pink | Immutable physical records written once per step and row. |
-| Cyan | Logical beam that references records through ancestry. |
+| 绿色 | 共享的 prompt 派生状态。 |
+| 粉色 | 每步每行写一次、不再修改的物理记录。 |
+| 青色 | 通过 ancestry 引用记录的逻辑 Beam。 |
 
-Fan-out and duplication change only the ancestry mapping; sibling rows can
-reference the same parent record without copying it.
+fan-out 和复制只改变 ancestry 映射；多个 sibling 行可以引用同一个父记录，无需复制记录本身。
 
-1. Forward all beam rows through the model. Full-attention layers use the
-   existing shared-prefix and suffix-pool path. GDN layers use OneLA replay
-   and write their output; no per-beam recurrent state is materialized.
-2. Run candidate scoring, constraints and beam selection as today.
-3. Update the ancestry mapping from the selected parent indices. Append the
-   new step's GTR and raw QKV records for the active rows. Do not reorder or
-   copy any GDN record.
-4. For the next step, a beam reads its GTRs through ancestry and gathers its
-   last three raw QKV frames through the same ancestry mapping.
+1. 所有 Beam 行通过模型 forward。Full attention 层使用现有共享 prefix 和 suffix pool 路径；GDN 层使用 OneLA replay 并写输出，不物化 per-beam 递推状态。
+2. 按现有逻辑执行候选评分、约束和 Beam 选择。
+3. 根据选中的父索引更新 ancestry 映射。为活跃行追加当前步的 GTR 和 raw QKV 记录。不重排、不复制任何 GDN 记录。
+4. 下一步中，Beam 通过 ancestry 读取 GTR，并通过同一 ancestry 映射 gather 最近 3 帧 raw QKV。
 
-The ancestry mapping can reuse `history_parent_ids` directly. If kernel
-lookup through the parent history is too indirect, precompute a compact
-ancestor-slot table for the retained raw frames only; this table is derived
-metadata and does not change record ownership.
+Ancestry 可以直接复用 `history_parent_ids`。如果 kernel 通过 parent history 间接查找代价过高，可以只为保留的 raw 帧预计算紧凑祖先槽位表；该表是派生元数据，不改变记录所有权。
 
-### Multi-prompt batch and graph execution
+### 多 Prompt Batch 与图执行
 
-- GR batches contain up to eight prompts. Each request owns an independent
-  `S_ctx`, GTR log and raw ring region; the worker flattens rows in
-  request-major order.
-- First milestone executes eagerly. Whole-step CUDA Graph capture follows
-  once numerical parity is established.
-- Graph replay requires fixed addresses for `S_ctx`, GTR, raw ring and
-  ancestry buffers, a device-side replay-depth value, and fixed-shape
-  ancestor tables. Replay depth must not be read on the host.
-- Graph capture is validated for each supported batch size, beam width and
-  replay mode. Dynamic beam widths require separate captured shapes.
+- GR batch 最多包含 8 个 prompt。每个 request 拥有独立的 `S_ctx`、GTR log 和 raw ring 区域；Worker 按 request-major 顺序展平行。
+- 首个里程碑先使用 eager 执行。数值对齐完成后再做整步 CUDA Graph capture。
+- Graph replay 要求 `S_ctx`、GTR、raw ring 和 ancestry buffer 地址固定，replay depth 由设备侧张量提供，祖先表形状固定。不能在 host 侧读取 replay depth。
+- 每种支持的 batch size、Beam width 和 replay 模式分别验证图捕获；动态 Beam width 需要单独捕获形状。
 
-### Kernel structure
+### Kernel 结构
 
-The fused GDN Decode kernel follows the OneLA shared-context layout:
+融合 GDN Decode kernel 采用 OneLA shared-context 布局：
 
-1. Each thread block owns a `B_V`-row value-dimension tile and a group of
-   beam rows. It loads the corresponding `S_ctx` tile once and reuses it
-   across the beam group.
-2. It gathers the three ancestral raw QKV frames, performs the width-4
-   depthwise convolution and SiLU, and normalizes the current query and key.
-3. It initializes the two projection accumulators and replays the ancestral
-   GTR chain entirely on chip.
-4. It computes the current transition and output, writes the output, and
-   appends the new GTR and raw record.
-5. No intermediate `d_v * d_k` state matrix is materialized or written back.
+1. 每个 thread block 负责一个 `B_V` 行 value 维度 tile 和一组 Beam 行。它只加载一次对应的 `S_ctx` tile，并在该 Beam 组内复用。
+2. gather 3 帧祖先 raw QKV，做 width-4 depthwise 卷积和 SiLU，并归一化当前 query 和 key。
+3. 初始化两个投影累加器，在片上完成祖先 GTR 链 replay。
+4. 计算当前转移和输出，写输出，并追加新的 GTR 和 raw 记录。
+5. 不物化、不回写任何中间 `d_v * d_k` 状态矩阵。
 
-An ordered torch or Triton reference implementation is kept for numerical
-testing and for CPU/CI coverage before the fused kernel is enabled.
+在启用融合 kernel 之前，保留 ordered torch 或 Triton 参考实现，用于数值测试和 CPU/CI 覆盖。
 
-### Startup validation and configuration
+### 启动校验与配置
 
-The Qwen3.5-0.8B OneLA path is admitted only when all of these hold:
+Qwen3.5-0.8B OneLA 路径只有在以下条件全部满足时才准入：
 
-- the text config is `qwen3_5_text` in text-only mode;
-- `layer_types` matches three GDN layers followed by one full-attention layer
-  for six blocks;
-- GDN key and value heads are 16 with K = V = 128 and convolution width 4;
-- full attention uses 8 query heads, 2 KV heads and head size 256;
-- CUDA, BF16, eager or explicitly supported graph mode, CUSTOM attention
-  backend, fixed beam width and no prefix caching, LoRA, KV transfer,
-  speculative decoding or User KV;
-- the Worker revalidates the loaded model, cache groups, state shapes and
-  dtypes before accepting a session.
+- 文本配置为纯文本模式的 `qwen3_5_text`；
+- `layer_types` 匹配 6 组“3 个 GDN 层 + 1 个 full attention 层”；
+- GDN key/value heads 为 16，K = V = 128，卷积宽度为 4；
+- full attention 为 8 个 query heads、2 个 KV heads、head size 256；
+- CUDA、BF16、eager 或显式支持的图模式、CUSTOM attention backend、固定 Beam width，且无 prefix caching、LoRA、KV transfer、speculative decoding 或 User KV；
+- Worker 在接受 session 前再次校验实际加载的模型、cache groups、state shapes 和 dtypes。
 
-Configuration additions:
+新增配置项：
 
-- replay mode: `ordered` (default), `projection` or `compact`;
-- `max_new_tokens` bound or raw ring capacity;
-- explicit OneLA enable/disable switch.
+- replay 模式：`ordered`（默认）、`projection` 或 `compact`；
+- `max_new_tokens` 上限或 raw ring 容量；
+- 显式 OneLA 开关。
 
-## Discussion points
+## 代码改动
 
-1. **Hybrid KV group ownership.** Should GDN state be managed through
-   native `MambaSpec` groups for the full session, or should GR own the
-   Decode state while only using native groups during Prefill? The RFC
-   recommends native Prefill followed by a one-time snapshot into GR-owned
-   Decode storage. Feedback is requested on scheduler lease/rollback
-   semantics and on whether keeping native groups alive longer would
-   simplify allocation.
-2. **`S_ctx` precision.** Is a BF16 high/low packing acceptable, or should
-   `S_ctx` stay FP32 in GR storage? The tradeoff is memory and bandwidth
-   versus exactness against the native FP32 state.
-3. **Convolution history limit.** Is a fixed raw ring with a bounded
-   `max_new_tokens` acceptable for the first phase, or should tiered
-   overflow allocation be included immediately? What output-length bound
-   should be exposed?
-4. **Replay mode rollout.** Should the first milestone ship ordered replay
-   only, or also projection and compact modes behind flags? What accuracy
-   threshold is required before enabling compact mode?
-5. **Ancestry representation.** Is reusing `history_parent_ids` directly
-   acceptable, or should the implementation always materialize compact
-   ancestor-slot tables for the last three frames to simplify graph replay?
-6. **Graph scope.** Should eager execution be the only supported mode for
-   the first milestone, with whole-step graph capture added after parity?
-   Which batch sizes and beam widths must be captured first?
-7. **GDN interception point.** Is intercepting the GDN Decode core through
-   a per-forward layer mapping stable across vLLM 0.36, or should the change
-   be an explicit GR model wrapper or a maintained runtime patch?
-8. **Multi-prompt batch layout.** Should each prompt own a separate storage
-   region, or should one flattened region cover the whole batch? Feedback on
-   the memory budget at beam widths 256 and 1024 is welcome.
-9. **Sliced head follow-up.** What accuracy and performance evidence should
-   gate enabling sliced, transposed or streaming LM-head paths for Qwen3.5
-   later?
-10. **Acceptance thresholds.** What error tolerance should gate correctness
-    against the FP32 FullState oracle (for example, the paper reports a
-    maximum absolute error of 4.88e-4 against FP32 FullState)?
-11. **FullState oracle.** Should the FullState path remain a user-visible
-    mode or only a test oracle?
-12. **Branch and upstreaming.** Should the implementation land on the main
-    repository `gdn` branch first, and what should be upstreamed as a
-    runtime patch versus kept in vLLM-GR?
+### 现有阻塞点
 
-## Risks and open questions
+| 位置 | 当前行为 | 需要的改动 |
+| --- | --- | --- |
+| `vllm_gr/config/execution.py` | 拒绝 `is_hybrid` 模型 | 增加 Qwen3.5-0.8B 精确几何校验和 OneLA 准入规则；其他 hybrid 模型继续拒绝 |
+| `vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py` | 拒绝 `is_hybrid`；要求单 KV group 且所有层为 `BeamAttentionImpl` | 允许 full-attention + mamba KV groups；分别校验 full attention 层和 GDN 层；Worker 重新校验加载模型和 cache 布局 |
+| `vllm_gr/v1/core/sched/beam_async_scheduler.py`、`vllm_gr/v1/beam/dispatch.py` | 假设单 KV group | 显式选择 dense full-attention group；处理 Mamba group 分配、lease、rollback 和释放；dense group 保持 `kv_blocks[request][block]` 形状 |
+| `vllm_gr/v1/worker/runner.py`（`initialize_gr_attention`） | 要求所有带 `attn_backend` 的层使用 `BeamAttentionBackend` | 放行 `GDNAttentionBackend` 层，并绑定 GR GDN Decode target |
+| `vllm_gr/models/__init__.py`、`vllm_gr/models/qwen3.py` | 仅识别 `qwen3` 和 `qwen3_moe`；投影能力仅 Qwen3 | 增加 `qwen3_5_text` 特征项；对当前模型保持 sliced、transposed 和 streaming head 路径关闭 |
+| `vllm_gr/platforms/interface.py`（`get_attn_backend_cls`） | CUSTOM 对所有 attention 层返回 Beam backend | 确认该覆盖只作用于 full attention 层；GDN 层保留原生 backend |
+| `vllm_gr/v1/beam/session.py`、`vllm_gr/v1/worker/cuda/beam_state.py` | suffix KV 与 Beam state 重排 | 复用 ancestry；GDN 不参与 KV 重排，改为更新记录 ancestry |
+| Attention backend 与 graph capture | 仅面向 full attention | 增加 GDN OneLA metadata、执行和固定地址 graph buffer |
 
-| Risk or open question | Description |
+### 新增或扩展模块
+
+| 模块 | 职责 |
 | --- | --- |
-| Version upgrade | rc0 to rc1 does not touch these modules, but the repository pin and related contracts still need updating |
-| Hybrid KV group changes | Scheduler, allocator and stage metadata assume one KV group; lifecycle correctness across scan, session and abort must be verified |
-| GDN arithmetic order | vLLM 0.36 may change packed Decode, ReplaySSM or fused norm ordering relative to v0.34; ordered replay needs recalibration |
-| Numerical precision | Packing `S_ctx` (for example BF16 high plus low) affects error; the acceptable error threshold against FP32 must be defined |
-| Output length limit | The first phase uses a fixed raw ring; the `max_new_tokens` bound and overflow behavior must be decided |
-| State lifetime | Native Mamba state slots are released or reused after Prefill; Decode must not touch them after the handoff |
-| Graph compatibility | Record write addresses, variable replay depth and multi-prompt layout must satisfy fixed-address graph constraints |
-| Work branch | Implementation is planned on the `gdn` branch of the main vLLM-GR repository; confirm before starting |
+| `vllm_gr/models/qwen3_5.py` | 模型识别、几何校验、特征项和原生 logits 确认 |
+| `vllm_gr/config/execution.py` | 精确能力判断：模型类型、层类型、head 几何、eager/BF16、固定 Beam width |
+| GDN Decode 适配层 | 拦截 Qwen GDN Decode 核心并路由到 OneLA，同时保留原生 Prefill |
+| OneLA storage | `S_ctx` 快照与打包、GTR 和 raw log 管理、ancestry 路由、ring 与 overflow 策略 |
+| OneLA replay ops（`vllm_gr/ops/cuda/`） | ordered / projection / compact replay；融合 shared-context kernel；卷积历史 replay |
+| GDN metadata | 每行 request 槽、`S_ctx` 地址、replay depth、祖先表、记录写入位置；与 attention metadata 分离 |
+| Graph 支持 | 固定地址 GTR、raw 和 ancestry buffer；设备侧 replay depth；eager 和整步 graph replay |
 
-## Implementation phases
+### 配置与文档
 
-### P0: Environment and version baseline
+- 按现有配置 schema 增加 replay 模式（ordered、projection、compact）、`max_new_tokens` 或 raw ring 容量，以及 OneLA 准入开关。
+- 如果运行时 patch 涉及 vLLM GDN 或 hybrid runner，需要同步更新 `docs/design/runtime_patch_inventory.md` 和 `docs/design/patch_inventory.yaml`。
+- 更新配置参考、支持模型矩阵和限制说明。
 
-- Update `requirements/cuda.txt`, `requirements/npu.txt`,
-  `vllm_gr/platforms/compat.py` and related contract tests or CI resolvers
-  to `0.36.0rc1`.
-- Fix the runtime environment to install vLLM 0.36.0rc1; the current
-  environment still has vLLM 0.22.1.
-- Acceptance: existing baseline and import checks pass.
+## 参考实现与移植
 
-### P1: Integration skeleton
+项目 fork 中已有一份基于 vLLM 0.34 的 Qwen3.5-0.8B OneLA 实现，应作为移植基线而不是从零重写。其设计与本 RFC 一致：
 
-- Allow hybrid models; support scheduling, allocation, release and Worker
-  validation for full-attention plus Mamba KV groups.
-- Add exact Qwen3.5-0.8B geometry recognition; keep native `compute_logits`
-  and disable sliced head paths.
-- Wire native Prefill and the Prefill-to-Decode state snapshot.
-- Intercept GDN Decode with a straightforward FullState reference path as
-  the correctness oracle.
-- Acceptance: tiny or real Qwen3.5-0.8B matches native vLLM token by token
-  at beam width 1; multi-prompt batches run.
+- 原生 GDN Prefill 产出初始状态；
+- 每个 request 每层保存一份 prompt state 快照和卷积窗口；
+- Decode 期间按祖先链 replay；
+- 卷积窗口使用只追加的 raw pre-conv history；
+- 默认 ordered replay，可选 projection 和 compact 模式；
+- 支持 eager 执行和 CUDA Graph。
 
-### P2: OneLA numerical baseline
+移植到 vLLM 0.36.0rc1 时需要重新验证或适配：
 
-- Port ordered replay and branch-aware convolution history (Option B).
-- Implement `S_ctx`, GTR, ancestry and raw ring storage and routing.
-- Match FullState and native vLLM for identical inputs and beam decisions
-  at every step.
-- Cover output lengths 1 to 7, beam widths 1, 64, 128 and 256, multiple
-  prompts, dynamic widths, empty ancestry and short prompts.
-- Acceptance: accuracy, memory and bandwidth report meets the agreed
-  threshold.
+1. Qwen3.5 模型与 GDN 层 API（层名、`forward_cuda`、融合投影和 norm、custom op 调用、`no_compile_layers` 映射）。
+2. GDN metadata、Mamba state 布局、state dtype 和 block table 语义。
+3. GDN packed Decode 与 ReplaySSM 的算术和舍入顺序。
+4. ModelRunner V2、hybrid KV cache manager 和 stage adapter 变化。
+5. 应删除而非照搬的 v0.34 特定 workaround。
 
-### P3: Performance and graph execution
+## 验证与测试
 
-- Add projection and compact replay plus the fused shared-context GDN
-  kernel.
-- Integrate GR Decode graphs with fixed buffer addresses, device-side
-  replay depth and ancestry tables, and whole-step capture and replay.
-- Measure multi-prompt, wide-beam and long-prompt short-SID workloads.
-- Acceptance: report Decode-forward speedup, state capacity, DRAM traffic
-  and accuracy against FullState and ReplaySSM.
+- **CPU / L1**：GTR replay 数学参考测试，覆盖 GQA、fan-out、Beam 重排、输出长度 1、Beam width 1 和 256、非法或空祖先、短 prompt 卷积边界。
+- **GPU / L2-L3**：kernel 与 torch 参考对齐；原生 vLLM 与 GR 在 Beam width 1 下逐 token 对齐；GR FullState 与 OneLA 在宽 Beam 下对齐；扫描 head、Beam width 和 batch 形状。
+- **Graph / L4**：Prefill graph、整步 Decode graph capture/replay、多 prompt batch、动态 Beam width、长 prompt 短 SID 输出。
+- **精度**：FP32 参考误差、BF16 舍入一致性、卷积/SiLU 舍入顺序。
+- **性能 / L5**：Decode-forward 加速、持久状态容量、写入量和 DRAM 流量，按项目 benchmark 规范报告。
+- 除 OneLA 外，保留 FullState 路径作为回归 oracle。
 
-### P4: Configuration, documentation and regression
+## 讨论点
 
-- Add configuration fields, defaults, startup validation and error
-  messages.
-- Update patch inventory for any runtime patches.
-- Add tests with exactly one L1-L5 level and at least one platform marker;
-  `--strict-test-levels` must pass.
-- Record hardware, runtime, model, runner, graph mode and output location
-  per the benchmark policy, keeping functional, accuracy and performance
-  claims separate.
+1. **Hybrid KV group 归属。** GDN 状态是全程使用原生 `MambaSpec` group 管理，还是 Prefill 使用原生 group、Decode 由 GR 持有状态？本 RFC 建议原生 Prefill 后一次性快照到 GR-owned Decode 存储。请反馈调度器 lease/rollback 语义，以及延长原生 group 生命周期是否更利于分配。
+2. **`S_ctx` 精度。** BF16 high/low 打包是否可接受，还是应保持 FP32？需要在内存/带宽和与原生 FP32 状态的一致性之间权衡。
+3. **卷积历史上限。** 首期固定 raw ring + 有界 `max_new_tokens` 是否可接受，还是应立即支持分层 overflow？应暴露多大的输出长度上限？
+4. **Replay 模式上线顺序。** 首个里程碑只上 ordered replay，还是同时在开关后提供 projection 和 compact？启用 compact 前需要什么精度阈值？
+5. **Ancestry 表示。** 直接复用 `history_parent_ids` 是否可接受，还是应始终为最近 3 帧物化紧凑祖先槽位表以简化图 replay？
+6. **Graph 范围。** 首个里程碑是否只支持 eager，数值对齐后再加整步 graph capture？首批需要捕获哪些 batch size 和 Beam width？
+7. **GDN 拦截点。** 通过 per-forward 层映射拦截 GDN Decode 核心在 vLLM 0.36 上是否稳定，还是应改为显式 GR 模型包装或维护 runtime patch？
+8. **多 Prompt Batch 布局。** 每个 prompt 独立存储区域，还是整个 batch 使用一块展平区域？在 Beam width 256 和 1024 下的内存预算需要反馈。
+9. **Sliced head 后续。** 后续启用 Qwen3.5 sliced、transposed 或 streaming LM head 需要什么精度和性能证据？
+10. **验收阈值。** 与 FP32 FullState oracle 对比的误差阈值如何定（论文报告相对 FP32 FullState 的最大绝对误差为 4.88e-4）？
+11. **FullState oracle。** FullState 路径保留为用户可见模式，还是仅作为测试 oracle？
+12. **分支与上游化。** 是否先在主仓库 `gdn` 分支实现，以及哪些改动应作为 runtime patch 上游化、哪些留在 vLLM-GR？
+
+## 风险与待确认项
+
+| 风险或待确认项 | 说明 |
+| --- | --- |
+| 版本升级 | rc0 到 rc1 不涉及这些模块，但仓库 pin 和相关契约仍需更新 |
+| Hybrid KV group 改造 | 调度器、分配器和 stage metadata 假设单 KV group；需要验证 scan、session、abort 全生命周期的正确性 |
+| GDN 算术顺序 | vLLM 0.36 可能相对 v0.34 改变 packed Decode、ReplaySSM 或融合 norm 顺序，ordered replay 需要重新标定 |
+| 数值精度 | `S_ctx` 打包（如 BF16 high + low）影响误差，需定义相对 FP32 的验收阈值 |
+| 输出长度上限 | 首期 raw ring 固定，需确定 `max_new_tokens` 上限和溢出行为 |
+| 状态生命周期 | 原生 Mamba state slot 在 Prefill 后释放或复用；交接后 Decode 不得再访问 |
+| Graph 兼容 | 记录写入地址、可变 replay depth 和多 prompt 布局需满足固定地址 graph 约束 |
+| 工作分支 | 计划在主仓库 `gdn` 分支实现，开始前确认 |
+
+## 实施阶段
+
+### P0：环境与版本基线
+
+- 将 `requirements/cuda.txt`、`requirements/npu.txt`、`vllm_gr/platforms/compat.py` 及相关契约测试或 CI resolver 升级到 `0.36.0rc1`。
+- 修正运行环境，安装 vLLM 0.36.0rc1；当前环境仍是 vLLM 0.22.1。
+- 验收：现有基线和导入检查通过。
+
+### P1：接入骨架
+
+- 放开 hybrid 模型；支持 full-attention + mamba KV group 的调度、分配、释放和 Worker 校验。
+- 增加 Qwen3.5-0.8B 精确几何识别；保持原生 `compute_logits`，关闭 sliced head 路径。
+- 打通原生 Prefill 和 Prefill → Decode 状态快照。
+- 用直白的 FullState 参考路径拦截 GDN Decode，作为正确性 oracle。
+- 验收：tiny 或真实 Qwen3.5-0.8B 在 Beam width 1 下与原生 vLLM 逐 token 对齐；多 prompt batch 可运行。
+
+### P2：OneLA 数值基线
+
+- 移植 ordered replay 和分支感知卷积历史（方案 B）。
+- 实现 `S_ctx`、GTR、ancestry 和 raw ring 存储与路由。
+- 对相同输入和 Beam 决策序列，每步与 FullState 和原生 vLLM 对齐。
+- 覆盖输出长度 1~7、Beam width 1/64/128/256、多 prompt、动态宽度、空祖先和短 prompt。
+- 验收：精度、显存和带宽报告达到约定阈值。
+
+### P3：性能与图执行
+
+- 增加 projection 和 compact replay 以及融合 shared-context GDN kernel。
+- 接入 GR Decode graph：固定 buffer 地址、设备侧 replay depth 和祖先表、整步 capture/replay。
+- 测量多 prompt、宽 Beam、长 prompt 短 SID 负载。
+- 验收：报告相对 FullState 和 ReplaySSM 的 Decode-forward 加速、状态容量、DRAM 流量和精度。
+
+### P4：配置、文档与回归
+
+- 增加配置项、默认值、启动校验和错误提示。
+- 对运行时 patch 更新 patch inventory。
+- 添加恰好声明一个 L1-L5 级别且至少一个平台 marker 的测试，`--strict-test-levels` 必须通过。
+- 按 benchmark 规范记录硬件、运行时、模型、runner、graph 模式和输出位置，功能、精度和性能结论分开。
