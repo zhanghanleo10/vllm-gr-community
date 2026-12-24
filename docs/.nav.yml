@@ -35,6 +35,8 @@ nav:
     - Design Documents:
       - design/index.md
       - design/architecture_overview.md
+      - RFCs:
+        - design/rfcs/0001_qwen35_onela.md
       - Feature Design:
         - Requests and Scheduling:
           - design/feature/beam_batch_execution.md

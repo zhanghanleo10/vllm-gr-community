@@ -10,6 +10,10 @@ settings and supported combinations, see
 [configuration](../configuration/README.md) and
 [feature compatibility](../user_guide/feature_compatibility.md).
 
+## RFCs
+
+- [Qwen3.5-0.8B OneLA decoding](rfcs/0001_qwen35_onela.md) proposes hybrid full-attention and GDN support for Qwen3.5-0.8B using OneLA shared-context Decode.
+
 ## Feature design
 
 ### Requests and scheduling
