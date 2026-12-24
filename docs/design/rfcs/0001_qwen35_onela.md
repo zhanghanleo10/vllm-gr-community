@@ -74,6 +74,41 @@ history across beams.
 
 ## Proposed design
 
+### Architecture overview
+
+```mermaid
+flowchart LR
+    P["Prompt tokens"] --> N["Native vLLM Prefill<br/>GDN kernels + full-attention KV"]
+    N --> SNAP["Per-request snapshot<br/>S_ctx + 3-frame conv tail"]
+    N --> KV["Shared prompt KV pages"]
+    SNAP --> STORE["GR session storage"]
+    KV --> STORE
+    STORE --> ATT["Full-attention layers<br/>shared prefix + suffix pool"]
+    STORE --> GDN["GDN layers<br/>OneLA replay"]
+    GDN --> OUT["GDN output + append GTR and raw QKV"]
+    ATT --> LOGITS["Logits and candidate scoring"]
+    OUT --> LOGITS
+    LOGITS --> SEL["Beam selection"]
+    SEL --> ANC["Update ancestry only"]
+    ANC --> ATT
+    ANC --> GDN
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef work fill:#ffe0b2,stroke:#ef6c00;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class P,KV shared;
+    class N,ATT,GDN,SEL work;
+    class SNAP,STORE,ANC state;
+    class OUT,LOGITS output;
+```
+
+| Color | Meaning |
+| --- | --- |
+| Green | Shared input: prompt tokens, shared prompt KV pages. |
+| Orange | Computation: Prefill, attention layers, GDN replay, beam selection. |
+| Pink | Persistent state: snapshots, GR session storage, ancestry metadata. |
+| Cyan | Outputs: GDN output, logits and candidate scores. |
+
 ### OneLA summary
 
 OneLA represents the recurrent state of every beam with three components:
@@ -152,6 +187,30 @@ Each Decode step:
    records are not moved or copied.
 
 ### Convolution state: append-only raw history
+
+```mermaid
+flowchart LR
+    P["Prompt conv tail<br/>3 raw pre-conv frames"] --> W["Convolution window<br/>raw_{t-3} .. raw_t"]
+    H["Last 3 ancestral raw records"] --> W
+    C["Current raw QKV"] --> W
+    W --> K["Width-4 depthwise conv + SiLU"]
+    K --> QKV["q, k, v"]
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef work fill:#ffe0b2,stroke:#ef6c00;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class P shared;
+    class H,C,W state;
+    class K work;
+    class QKV output;
+```
+
+| Color | Meaning |
+| --- | --- |
+| Green | Prompt-derived convolution tail. |
+| Pink | Raw pre-convolution history and current window. |
+| Orange | Depthwise convolution and SiLU. |
+| Cyan | Post-convolution QKV inputs to the GDN step. |
 
 The causal convolution depends on the last three **pre-convolution** mixed
 QKV vectors. Post-convolution QKV cannot reconstruct that window, so the
@@ -298,6 +357,34 @@ Sizing notes:
 For one request, GDN layer and value head, the current step with query
 `q_t`, key `k_t` and value `v_t` proceeds as follows.
 
+```mermaid
+flowchart LR
+    S["S_ctx"] --> UQ["u_q = S_ctx q_t"]
+    S --> UK["u_k = S_ctx k_t"]
+    R["Ancestral GTRs<br/>r_0 ... r_{t-1}"] --> RQ["Replay onto u_q<br/>alpha_j u_q + delta_j (k_j^T q_t)"]
+    R --> RK["Replay onto u_k<br/>alpha_j u_k + delta_j (k_j^T k_t)"]
+    UQ --> RQ
+    UK --> RK
+    RQ --> O["delta_t and o_t"]
+    RK --> O
+    O --> APP["Append r_t = (alpha_t, delta_t, k_t)"]
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef work fill:#ffe0b2,stroke:#ef6c00;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class S shared;
+    class RQ,RK work;
+    class R,APP state;
+    class UQ,UK,O output;
+```
+
+| Color | Meaning |
+| --- | --- |
+| Green | Shared prompt-derived state. |
+| Orange | Projection replay work. |
+| Pink | Append-only transition records. |
+| Cyan | Projection accumulators and current output. |
+
 1. Normalize `q_t` and `k_t` with the model's L2 norm and epsilon, scale `q_t`
    by `1 / sqrt(d_k)`, and apply the width-4 causal convolution to the raw
    QKV frames `raw_{t-3..t}` followed by SiLU.
@@ -319,6 +406,32 @@ compact replay are performance variants of the same mathematics.
 
 ### Prefill handoff protocol
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant E as EngineCore and Scheduler
+    participant W as GR Worker
+    participant M as Native vLLM model
+    participant G as GDN OneLA owner
+    participant B as Beam state
+    E->>W: Dispatch prompt batch
+    W->>M: Native Prefill forward
+    M-->>W: Hidden rows and GDN state slot indices
+    W->>G: Snapshot S_ctx and 3-frame conv tail
+    W->>B: Initialize beam ancestry and first candidates
+    loop Each Decode step
+        E->>W: Dispatch W beam rows
+        W->>M: Forward full-attention and GDN layers
+        M->>G: GDN layer Decode call
+        G->>G: Conv history and projection replay, append GTR and raw QKV
+        G-->>M: GDN output
+        M-->>W: Logits
+        W->>B: Candidate scoring, constraints and beam selection
+        B-->>G: Selected parent indices
+        G->>G: Update ancestry only
+    end
+```
+
 1. Run the native vLLM Prefill forward for all request groups. During the
    forward, capture the native GDN state-slot indices from the GDN metadata
    while the forward context is live, and apply the same request
@@ -335,6 +448,41 @@ state shapes, dtypes and cache group layout. Unsupported layouts are
 rejected before any state is written.
 
 ### Decode step ordering and ancestry
+
+```mermaid
+flowchart LR
+    S0["S_ctx shared prompt state"]
+    subgraph LOG["Append-only GTR and raw records"]
+        R00["step 0 row 0"]
+        R01["step 0 row 1"]
+        R10["step 1 row 0<br/>parent = step 0 row 0"]
+        R11["step 1 row 1<br/>parent = step 0 row 0"]
+        R12["step 1 row 2<br/>parent = step 0 row 1"]
+    end
+    S0 --> R00
+    S0 --> R01
+    R00 --> R10
+    R00 --> R11
+    R01 --> R12
+    R10 -.->|"ancestry lookup"| B["Beam at step 2"]
+    R11 -.->|"ancestry lookup"| B
+    R12 -.->|"ancestry lookup"| B
+    classDef shared fill:#d9f2d9,stroke:#2e7d32;
+    classDef state fill:#f8bbd0,stroke:#c2185b;
+    classDef output fill:#b2ebf2,stroke:#00838f;
+    class S0 shared;
+    class R00,R01,R10,R11,R12 state;
+    class B output;
+```
+
+| Color | Meaning |
+| --- | --- |
+| Green | Shared prompt-derived state. |
+| Pink | Immutable physical records written once per step and row. |
+| Cyan | Logical beam that references records through ancestry. |
+
+Fan-out and duplication change only the ancestry mapping; sibling rows can
+reference the same parent record without copying it.
 
 1. Forward all beam rows through the model. Full-attention layers use the
    existing shared-prefix and suffix-pool path. GDN layers use OneLA replay
