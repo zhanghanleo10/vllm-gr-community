@@ -108,8 +108,8 @@ Prefill 保持原生：
 - GDN 层继续使用原生 vLLM GDN Prefill kernel 和 `MambaSpec` 状态组，不引入新的 Prefill kernel。
 - Full attention 层保留现有 GR prompt KV 路径。
 - 在 Prefill → Decode 交界处，对每个 request、每个 GDN 层只做一次快照：
-  - 从原生 Mamba state slot 读取递推状态 `S_ctx`（FP32 `[16, 128, 128]`），按 OneLA 格式打包；
-  - 复制原生卷积窗口（3 帧 raw pre-conv QKV）。
+    - 从原生 Mamba state slot 读取递推状态 `S_ctx`（FP32 `[16, 128, 128]`），按 OneLA 格式打包；
+    - 复制原生卷积窗口（3 帧 raw pre-conv QKV）。
 
 交接后，Decode 不再读写原生 Mamba state slot。原因有两点：原生 packed GDN Decode 会原地更新状态，多个 sibling Beam 共享同一个 state index 会互相污染；原生 state slot 的生命周期绑定原生 request，而 GR session 需要独立的 Decode 生命周期。
 
